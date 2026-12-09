@@ -416,7 +416,7 @@ dependencies = [
 [[package]]
 name = "dyna-zarr-arrays"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/dyna_zarr?rev=8699f9b34a5bee5e550e7c436b65cf9de6aa99f7#8699f9b34a5bee5e550e7c436b65cf9de6aa99f7"
+source = "git+https://github.com/bugraoezdemir/dyna_zarr?rev=0092730a371b1828fc55cd05d68d490fa918c669#0092730a371b1828fc55cd05d68d490fa918c669"
 dependencies = [
  "dyna-zarr-filters",
  "dyna-zarr-transforms",
@@ -432,7 +432,7 @@ dependencies = [
 [[package]]
 name = "dyna-zarr-filters"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/dyna_zarr?rev=8699f9b34a5bee5e550e7c436b65cf9de6aa99f7#8699f9b34a5bee5e550e7c436b65cf9de6aa99f7"
+source = "git+https://github.com/bugraoezdemir/dyna_zarr?rev=0092730a371b1828fc55cd05d68d490fa918c669#0092730a371b1828fc55cd05d68d490fa918c669"
 dependencies = [
  "rayon",
 ]
@@ -440,7 +440,7 @@ dependencies = [
 [[package]]
 name = "dyna-zarr-transforms"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/dyna_zarr?rev=8699f9b34a5bee5e550e7c436b65cf9de6aa99f7#8699f9b34a5bee5e550e7c436b65cf9de6aa99f7"
+source = "git+https://github.com/bugraoezdemir/dyna_zarr?rev=0092730a371b1828fc55cd05d68d490fa918c669#0092730a371b1828fc55cd05d68d490fa918c669"
 dependencies = [
  "serde_json",
 ]
@@ -1245,7 +1245,7 @@ dependencies = [
 [[package]]
 name = "ome-zarr-pyramid"
 version = "0.0.1"
-source = "git+https://github.com/Euro-BioImaging/ome_zarr_pyramid?rev=bd73e58a91c5805edeaf5fbe35a94dc65908bd57#bd73e58a91c5805edeaf5fbe35a94dc65908bd57"
+source = "git+https://github.com/Euro-BioImaging/ome_zarr_pyramid?rev=5f1ccdd716d8488bcb160141f77559445b2cbd60#5f1ccdd716d8488bcb160141f77559445b2cbd60"
 dependencies = [
  "dyna-zarr-arrays",
  "dyna-zarr-transforms",
