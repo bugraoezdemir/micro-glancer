@@ -1942,7 +1942,41 @@ impl Viewer {
             source,
             position,
             channels,
+            rest,
         } = opened;
+        let index = self.add_one(path, source, position, channels)?;
+        let mut last = index;
+        for more in rest {
+            last = self.add_opened(more)?;
+        }
+        Ok(last)
+    }
+
+    /// As [`Viewer::add_field`] for group `part` of a file read through microgate (None:
+    /// every group; see [`Opened::open_part`]).
+    pub fn add_part(&mut self, path: &Path, part: Option<usize>) -> Result<usize, ViewerError> {
+        self.add_opened(Opened::open_part(
+            path,
+            ALL_FIELDS,
+            part,
+            &Progress::default(),
+        )?)
+    }
+
+    /// As [`Viewer::open`] for group `part` of a file read through microgate.
+    pub fn open_part(&mut self, path: &Path, part: Option<usize>) -> Result<(), ViewerError> {
+        let opened = Opened::open_part(path, ALL_FIELDS, part, &Progress::default())?;
+        self.open_opened(opened)
+    }
+
+    /// One layer of `source` (see [`Viewer::add_opened`]).
+    fn add_one(
+        &mut self,
+        path: PathBuf,
+        source: Source,
+        position: Vec<f64>,
+        channels: Vec<ChannelDisplay>,
+    ) -> Result<usize, ViewerError> {
         let path = path.as_path();
         let label = source.label;
         if source.z_axis.is_some() {
@@ -3615,21 +3649,48 @@ pub struct Opened {
     source: Source,
     position: Vec<f64>,
     channels: Vec<ChannelDisplay>,
+    /// A file read through microgate: its other groups of images (decision V-7b), each
+    /// added as a layer above this one.
+    rest: Vec<Opened>,
 }
 
 impl Opened {
     /// Open the image at `path` (see [`Viewer::add_field`]; `field` [`ALL_FIELDS`] for
-    /// every field of a plate), counting in `progress` the images opened.
+    /// every field of a plate), counting in `progress` the images opened. A file in one
+    /// of the microscopes' own formats opens with every group of its images.
     pub fn open(path: &Path, field: usize, progress: &Progress) -> Result<Self, ViewerError> {
-        let source = Source::open_counted(path, field, progress)?;
+        Self::open_part(path, field, None, progress)
+    }
+
+    /// As [`Opened::open`]; for a file read through microgate, only group `part` of its
+    /// images when given (None: every group).
+    pub fn open_part(
+        path: &Path,
+        field: usize,
+        part: Option<usize>,
+        progress: &Progress,
+    ) -> Result<Self, ViewerError> {
+        let mut sources = if source::is_original(path) {
+            Source::open_file(path, part, progress)?
+        } else {
+            vec![Source::open_counted(path, field, progress)?]
+        };
+        let first = sources.remove(0);
+        let mut opened = Self::of(path, first);
+        opened.rest = sources.into_iter().map(|s| Self::of(path, s)).collect();
+        Ok(opened)
+    }
+
+    fn of(path: &Path, source: Source) -> Self {
         let position = source.default_position.clone();
         let channels = Viewer::initial_display(&source, &position);
-        Ok(Self {
+        Self {
             path: path.to_path_buf(),
             source,
             position,
             channels,
-        })
+            rest: Vec::new(),
+        }
     }
 }
 
@@ -3644,7 +3705,7 @@ pub struct HistogramJob {
 enum JobValues {
     /// A region of a level, read when the job runs.
     Read {
-        array: dyna_zarr_arrays::SourceRef,
+        array: microgate::arrays::SourceRef,
         start: Vec<u64>,
         stop: Vec<u64>,
         texel: Texel,

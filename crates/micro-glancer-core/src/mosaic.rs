@@ -19,10 +19,10 @@
 
 use std::sync::Arc;
 
-use dyna_zarr_arrays::pool::{piece_plan, pieces};
-use dyna_zarr_arrays::{region, DType, Out, ReadError, Source, SourceRef};
-use dyna_zarr_transforms::Matrix;
-use ome_zarr_pyramid::{Image, Location};
+use microgate::arrays::pool::{piece_plan, pieces};
+use microgate::arrays::{region, DType, Out, ReadError, Source, SourceRef};
+use microgate::ozp::{Image, Location};
+use microgate::transforms::Matrix;
 
 use crate::placement::{placement, Scene};
 
@@ -234,12 +234,21 @@ impl Source for MosaicArray {
     }
 }
 
-/// One member opened: its name, its path below the group, the image, its levels' arrays
-/// and each level's matrix with its placement (index to the shared system).
+/// One member opened: its name, its path below the group (or within its file), what
+/// the viewer needs of its image (axes, axis roles, level paths, omero, version), its
+/// levels' arrays and each level's matrix with its placement (index to the shared
+/// system). An OME-Zarr image ([`open_member`]) and an image of a file read through
+/// microgate (`source.rs`) are members alike.
 pub struct Member {
     pub name: String,
     pub rel: String,
-    pub image: Image,
+    pub axes: Vec<String>,
+    /// the channel axis and the z axis (see `source.rs`)
+    pub roles: (Option<usize>, Option<usize>),
+    /// each level's path (its name in the layer list)
+    pub paths: Vec<String>,
+    pub omero: Option<serde_json::Value>,
+    pub version: String,
     pub arrays: Vec<SourceRef>,
     pub matrices: Vec<Matrix>,
 }
@@ -282,7 +291,11 @@ pub fn open_member(
     Ok(Member {
         name: name.to_string(),
         rel: rel.to_string(),
-        image,
+        axes,
+        roles: crate::source::axis_roles(ms),
+        paths: ms.levels.iter().map(|lv| lv.path.clone()).collect(),
+        omero: image.omero.clone(),
+        version: image.version.clone(),
         arrays,
         matrices,
     })
@@ -314,54 +327,80 @@ fn yx(m: &Matrix, n: usize) -> Result<(f64, f64, f64, f64), String> {
     Ok((sx, sy, m.get(x, n), m.get(y, n)))
 }
 
-/// The members that fit the first one (same axes, same lead shape, same pixel size at
-/// level 0), each with its tag, and the others with why. The first member decides.
+/// Whether `m` fits `first` (same axes, same lead shape, same pixel size at level 0, both
+/// placeable on a pixel grid), or why not.
+pub fn fits(first: &Member, m: &Member) -> Result<(), String> {
+    let n = first.arrays[0].shape().len();
+    if m.axes != first.axes || m.arrays[0].shape().len() != n {
+        return Err(format!("{}: other axes than {}", m.name, first.name));
+    }
+    if m.arrays[0].shape()[..n - 2] != first.arrays[0].shape()[..n - 2] {
+        return Err(format!(
+            "{}: other channels or planes than {}",
+            m.name, first.name
+        ));
+    }
+    match (yx(&m.matrices[0], n), yx(&first.matrices[0], n)) {
+        (Ok((sx, sy, ..)), Ok((fx, fy, ..))) => {
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs();
+            if close(sx, fx) && close(sy, fy) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{}: pixel size ({sy}, {sx}), {} has ({fy}, {fx})",
+                    m.name, first.name
+                ))
+            }
+        }
+        (Err(e), _) | (_, Err(e)) => Err(format!("{}: {e}", m.name)),
+    }
+}
+
+/// Whether `m` can be put on a pixel grid at all (not rotated or sheared in y-x, positive
+/// scales), or why not.
+pub fn gridable(m: &Member) -> Result<(), String> {
+    yx(&m.matrices[0], m.arrays[0].shape().len())
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", m.name))
+}
+
+/// The members that fit the first one (see [`fits`]), each with its tag, and the others
+/// with why. The first member decides.
 pub fn compatible<T>(members: Vec<(T, Member)>) -> (Vec<(T, Member)>, Vec<String>) {
     let mut kept: Vec<(T, Member)> = Vec::new();
     let mut skipped = Vec::new();
-    let axes = |m: &Member| -> Vec<String> {
-        m.image.multiscales[0]
-            .axes
-            .iter()
-            .map(|a| a.name.clone())
-            .collect()
-    };
     for (tag, m) in members {
         let Some((_, first)) = kept.first() else {
-            match yx(&m.matrices[0], m.arrays[0].shape().len()) {
-                Ok(_) => kept.push((tag, m)),
-                Err(e) => skipped.push(format!("{}: {e}", m.name)),
+            match gridable(&m) {
+                Ok(()) => kept.push((tag, m)),
+                Err(e) => skipped.push(e),
             }
             continue;
         };
-        let n = first.arrays[0].shape().len();
-        if axes(&m) != axes(first) || m.arrays[0].shape().len() != n {
-            skipped.push(format!("{}: other axes than {}", m.name, first.name));
-            continue;
-        }
-        if m.arrays[0].shape()[..n - 2] != first.arrays[0].shape()[..n - 2] {
-            skipped.push(format!(
-                "{}: other channels or planes than {}",
-                m.name, first.name
-            ));
-            continue;
-        }
-        match (yx(&m.matrices[0], n), yx(&first.matrices[0], n)) {
-            (Ok((sx, sy, ..)), Ok((fx, fy, ..))) => {
-                let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs();
-                if !(close(sx, fx) && close(sy, fy)) {
-                    skipped.push(format!(
-                        "{}: pixel size ({sy}, {sx}), {} has ({fy}, {fx})",
-                        m.name, first.name
-                    ));
-                    continue;
-                }
-                kept.push((tag, m));
-            }
-            (Err(e), _) | (_, Err(e)) => skipped.push(format!("{}: {e}", m.name)),
+        match fits(first, &m) {
+            Ok(()) => kept.push((tag, m)),
+            Err(e) => skipped.push(e),
         }
     }
     (kept, skipped)
+}
+
+/// `members` in groups that fit together (see [`fits`]), in order: each member joins the
+/// first group whose first member it fits, or starts a group of its own. A member that
+/// cannot be put on a grid (rotated or sheared) is a group of its own.
+pub fn groups(members: Vec<Member>) -> Vec<Vec<Member>> {
+    let mut out: Vec<Vec<Member>> = Vec::new();
+    for m in members {
+        let at = gridable(&m).ok().and_then(|_| {
+            out.iter()
+                .position(|g| gridable(&g[0]).is_ok() && fits(&g[0], &m).is_ok())
+        });
+        match at {
+            Some(i) => out[i].push(m),
+            None => out.push(vec![m]),
+        }
+    }
+    out
 }
 
 /// How `members` (compatible, see [`compatible`]) are arranged: at their positions, or,

@@ -4,8 +4,11 @@
 #
 # zarrs (through dyna-zarr's arrays) compiles C / C++ libraries from source through its
 # -sys crates (c-blosc, LZ4, Snappy, zlib, zstd): a C and a C++ compiler are needed,
-# which every runner and the manylinux container have. wgpu needs nothing at build
-# time: it loads Vulkan, Metal or DX12 when the viewer starts.
+# which every runner and the manylinux container have. micro-reader's codecs (through
+# microgate) also build libjpeg-turbo with CMake and its x86 SIMD with NASM, and jxrlib:
+# the steps below are micro-reader's own (its build-codecs.yml), and
+# MICRO_READER_REQUIRE_SIMD makes a wheel without SIMD fail instead of shipping slow.
+# wgpu needs nothing at build time: it loads Vulkan, Metal or DX12 when the viewer starts.
 name: Build wheels
 
 on:
@@ -13,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  MICRO_READER_REQUIRE_SIMD: "1"
+  NASM_VERSION: "2.16.03"
 
 jobs:
   wheels:
@@ -29,11 +36,37 @@ jobs:
           - { name: windows-x64, runner: windows-latest, target: x64 }
     steps:
       - uses: actions/checkout@v4
+      # NASM for libjpeg-turbo's x86 SIMD (Linux x86_64 builds it inside the
+      # manylinux container below; ARM targets need none)
+      - name: NASM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: NASM (macOS, for the x86_64 wheel)
+        if: runner.os == 'macOS' && matrix.platform.target == 'x86_64'
+        run: brew install nasm
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
           manylinux: auto          # ignored outside Linux
           args: --release --locked --out dist
+          # the manylinux container: its own NASM (the distribution's is too old for
+          # AVX2) and CMake; the SIMD requirement passed in
+          docker-options: -e MICRO_READER_REQUIRE_SIMD=1
+          before-script-linux: |
+            set -e
+            if ! command -v cmake >/dev/null 2>&1; then
+              python3 -m pip install cmake || pip3 install cmake
+            fi
+            if [ "$(uname -m)" = "x86_64" ] && ! command -v nasm >/dev/null 2>&1; then
+              curl -fsSL "https://www.nasm.us/pub/nasm/releasebuilds/${NASM_VERSION:-2.16.03}/nasm-${NASM_VERSION:-2.16.03}.tar.xz" -o /tmp/nasm.tar.xz
+              tar -xJf /tmp/nasm.tar.xz -C /tmp
+              (cd /tmp/nasm-${NASM_VERSION:-2.16.03} && ./configure --prefix=/usr/local >/dev/null && make -j"$(nproc)" >/dev/null && make install >/dev/null)
+            fi
+            cmake --version
+            if [ "$(uname -m)" = "x86_64" ]; then nasm -v; fi
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.platform.name }}

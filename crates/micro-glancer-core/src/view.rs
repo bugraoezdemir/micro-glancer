@@ -108,6 +108,10 @@ pub struct LayerState {
     /// A plate: the field shown in every well (-1: every field at its position).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<i64>,
+    /// A file read through microgate: the group of its images this layer shows (one
+    /// layer per group); absent: every group, each a layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
 }
 
 /// How a label image is shown: outlines, the selected id, only it, the colours' seed.
@@ -232,6 +236,7 @@ impl ViewState {
                 .iter()
                 .map(|l| LayerState {
                     image: l.path().to_string_lossy().into_owned(),
+                    part: l.source().part,
                     field: l.plate().map(|p| {
                         if p.field == crate::ALL_FIELDS {
                             -1
@@ -353,21 +358,25 @@ impl ViewState {
             .iter()
             .map(|l| l.path().to_string_lossy().into_owned())
             .collect();
+        let parts: Vec<Option<usize>> = v.layers().iter().map(|l| l.source().part).collect();
         let same = named.len() == states.len()
             && named.len() == shown.len()
             && named
                 .iter()
                 .zip(&shown)
-                .all(|(a, b)| Path::new(a) == Path::new(b));
+                .all(|(a, b)| Path::new(a) == Path::new(b))
+            && states.iter().zip(&parts).all(|(s, p)| s.part == *p);
         if !named.is_empty() && !same {
             if named.len() != states.len() {
                 return Err(ViewerError(
                     "view state: every layer needs its image when the images change".into(),
                 ));
             }
-            v.open(Path::new(named[0]))?;
-            for path in &named[1..] {
-                v.add(Path::new(path))?;
+            // a layer of a file's group opens that group alone; one without a group
+            // opens whole (a file then adds a layer per group)
+            v.open_part(Path::new(&states[0].image), states[0].part)?;
+            for s in &states[1..] {
+                v.add_part(Path::new(&s.image), s.part)?;
             }
         }
         // the camera first: a layer's z position then moves the camera's plane

@@ -463,8 +463,9 @@ impl Viewer {
         Ok(())
     }
 
-    /// The layers, bottom first: path, visible, opacity, transform (2 x 3), position,
-    /// channels, level and error of each.
+    /// The layers, bottom first: path, part and part_name (a file's group of images, None
+    /// for OME-Zarr), visible, opacity, transform (2 x 3), position, channels, level and
+    /// error of each.
     #[getter]
     fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let out = PyList::empty(py);
@@ -472,6 +473,9 @@ impl Viewer {
         for l in self.inner.layers() {
             let d = PyDict::new(py);
             d.set_item("path", l.path().to_string_lossy().into_owned())?;
+            // a file read through microgate: the group of its images (None: OME-Zarr)
+            d.set_item("part", l.source().part)?;
+            d.set_item("part_name", l.source().part_name.clone())?;
             d.set_item("version", &l.source().version)?;
             d.set_item("axes", &l.source().axes)?;
             d.set_item("visible", l.visible)?;

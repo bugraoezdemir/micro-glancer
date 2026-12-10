@@ -16,8 +16,8 @@
 //! The placement is a matrix over the image's own axes (by name; homogeneous), applied
 //! after its levels' matrices: `world = placement * level matrix * index`.
 
-use dyna_zarr_transforms::{Matrix, Transformation};
-use ome_zarr_pyramid::{Image, Location};
+use microgate::ozp::{Image, Location};
+use microgate::transforms::{Matrix, Transformation};
 use serde_json::{Map, Value};
 
 /// A coordinate transformation end's system name (`{"name": ...}` or a bare string).

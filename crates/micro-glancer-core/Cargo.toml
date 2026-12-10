@@ -4,7 +4,7 @@ version = "0.0.2"
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "micro-glancer's core: GPU rendering of OME-Zarr images from a tile cache, read through ome-zarr-pyramid and dyna-zarr's arrays (Workplan WP14)"
+description = "micro-glancer's core: GPU rendering of OME-Zarr images from a tile cache, read through microgate (ome-zarr-pyramid, micro-reader and dyna-zarr's arrays; Workplan WP14)"
 
 [dependencies]
 # rendering: Vulkan, Metal, DX12, GL, and software adapters (WARP, lavapipe)
@@ -16,13 +16,12 @@ bytemuck = { version = "1", features = ["derive"] }
 # the view state as JSON
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# ozp in Rust (DR9): images, levels and their matrices. The merge commit of ozp's pull
-# request #25 (its crate on dyna 0092730, as here and in microgate), on ozp's main.
-# To build against a local ozp checkout instead, add to .cargo/config.toml:
-#   [patch."https://github.com/Euro-BioImaging/ome_zarr_pyramid"]
-#   ome-zarr-pyramid = { path = "<ozp>/core/crates/ome-zarr-pyramid" }
-ome-zarr-pyramid = { git = "https://github.com/Euro-BioImaging/ome_zarr_pyramid", rev = "5f1ccdd716d8488bcb160141f77559445b2cbd60" }
-# tiles are region reads of dyna's engine arrays: the commit ozp's crate and microgate pin
-dyna-zarr-arrays = { git = "https://github.com/bugraoezdemir/dyna_zarr", rev = "0092730a371b1828fc55cd05d68d490fa918c669" }
-# scene transformations (NGFF 0.6 positions): the same commit
-dyna-zarr-transforms = { git = "https://github.com/bugraoezdemir/dyna_zarr", rev = "0092730a371b1828fc55cd05d68d490fa918c669" }
+# Every read goes through microgate (Workplan V12 step 3, decision V-6 = d): it pins
+# ozp's crate, dyna-zarr's crates and micro-reader's reader crate as one set (one dyna),
+# and re-exports them as microgate::ozp, microgate::arrays and microgate::transforms.
+# Pinned by git commit until the crates are on crates.io (MR39); the commit must stay in
+# microgate's main history (merge commits, never squash). To build against a local
+# microgate checkout instead, add to .cargo/config.toml:
+#   [patch."https://github.com/bugraoezdemir/microgate"]
+#   microgate = { path = "<microgate>" }
+microgate = { git = "https://github.com/bugraoezdemir/microgate", rev = "34cb1c0b5f948ddf603b167e5ff037ee47b2b306" }

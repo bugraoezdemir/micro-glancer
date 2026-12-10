@@ -3,8 +3,11 @@
     python scripts/third_party_licenses.py        (from the repository's root)
 
 The wheels link every crate of the normal dependency graph and the C / C++ libraries
-that zarrs' ``*-sys`` crates compile from source (``C_LIBRARIES``; zarrs comes through
-dyna-zarr's arrays): c-blosc, LZ4, Snappy, zlib and zstd. MIT, BSD and Apache licences
+that ``*-sys`` crates compile from source (``C_LIBRARIES``): c-blosc, LZ4, Snappy, zlib
+and zstd through zarrs (dyna-zarr's arrays), libdeflate and OpenJPEG through
+micro-reader's codecs. micro-reader-codecs' build.rs also compiles libjpeg-turbo and
+jxrlib from its ``vendor/`` (``VENDORED``), and its JPEG decoder follows libjpeg-turbo
+(``PORTED``); both are credited from that crate's own files. MIT, BSD and Apache licences
 ask for their notices in binary distributions, so each component's licence files are
 listed and their full texts written out, each distinct text once. Crates that ship no
 licence file have their texts in ``licenses/``. Adapted from dyna-zarr-core's script.
@@ -30,7 +33,29 @@ C_LIBRARIES = {
     "libz-sys": ("zlib", "src/zlib"),
     "zstd-sys": ("libzstd", "zstd"),
     "libmimalloc-sys": ("mimalloc", "c_src/mimalloc/v2"),
+    "libdeflate-sys": ("libdeflate", "libdeflate"),
+    "openjpeg-sys": ("OpenJPEG", "vendor"),
 }
+#: the crate whose build.rs compiles C libraries from its own vendor/ folder
+CODECS = "micro-reader-codecs"
+#: C libraries micro-reader-codecs' build.rs compiles from vendor/ -> (what of it is
+#: linked, its licence files in that crate, the statement its licence asks for, or "")
+VENDORED = {
+    "libjpeg-turbo": ("the JPEG decoder with its SIMD extensions (vendor/libjpeg-turbo)",
+                      ["vendor/libjpeg-turbo/LICENSE.md", "vendor/libjpeg-turbo/README.ijg"],
+                      "This software is based in part on the work of the Independent JPEG Group."),
+    "jxrlib (Microsoft JPEG XR)": ("the JPEG XR codec (vendor/jxrlib)", ["vendor/jxrlib/LICENSE"], ""),
+}
+#: code ported into micro-reader-codecs -> (where, its licence files in that crate, the
+#: statement its licence asks for)
+PORTED = {"libjpeg / libjpeg-turbo": (
+    "micro-reader-codecs' src/jpeg.rs: inverse DCT, chroma upsampling, YCbCr -> RGB",
+    ["licenses/libjpeg-turbo/LICENSE.md", "licenses/libjpeg-turbo/README.ijg"],
+    "This software is based in part on the work of the Independent JPEG Group.")}
+#: crates that ship no licence file, offered under several licences -> the one used and
+#: its standard text in licenses/ (crc-catalog, under lzma-rs through micro-reader: MIT
+#: OR Apache-2.0, used under Apache-2.0 as micro-reader does)
+CHOSEN = {"crc-catalog": ("Apache-2.0", "licenses/Apache-2.0/LICENSE")}
 #: crates that ship no licence file -> licence files of this repository standing for theirs
 OWN_FILES = {"blosc-src": ["licenses/c-blosc/LICENSE.txt"],
              # rc-zip (the zip reader under zarrs_zip) ships none; its repository's texts
@@ -51,10 +76,11 @@ for _crate in ("objc2-core-foundation", "objc2-core-graphics", "objc2-metal",
                          _OBJC2 + "LICENSE-APACHE.txt", _OBJC2 + "LICENSE-MIT.txt"]
 #: crates that ship no licence file -> the crate of the same authors and licence (same
 #: repository) whose files stand for theirs
-SAME_AS = {"zarrs_plugin": "zarrs"}
-#: our own crates, all MIT: this repository's, ome_zarr_pyramid's and dyna-zarr's
-OWN_CRATES = {"micro-glancer-core", "ome-zarr-pyramid", "dyna-zarr-transforms",
-              "dyna-zarr-arrays", "dyna-zarr-filters"}
+SAME_AS = {"zarrs_plugin": "zarrs", "alloc-stdlib": "alloc-no-stdlib"}
+#: our own crates, all MIT: this repository's, microgate's, ome_zarr_pyramid's,
+#: dyna-zarr's and micro-reader's
+OWN_CRATES = {"micro-glancer-core", "microgate", "ome-zarr-pyramid", "dyna-zarr-transforms",
+              "dyna-zarr-arrays", "dyna-zarr-filters", "micro-reader", "micro-reader-formats"}
 #: the targets the wheels are built for (.github/workflows/build-wheels.yml)
 TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin",
            "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
@@ -120,6 +146,10 @@ def main() -> int:
             directory = os.path.dirname(sibling["manifest_path"])
             files = license_files(directory)
             head += f"  (ships no licence file; same authors and licence as {SAME_AS[name]})\n"
+        if not files and name in CHOSEN:
+            used, text = CHOSEN[name]
+            files, directory = [os.path.join(HERE, text)], HERE
+            head += f"  (ships no licence file; used under {used}, the standard text)\n"
         if not files and name in OWN_FILES:
             files, directory = [os.path.join(HERE, f) for f in OWN_FILES[name]], HERE
             head += "  (ships no licence file; the texts from its source, kept in this repository)\n"
@@ -139,6 +169,17 @@ def main() -> int:
             libraries.append(library)
             sections.append(f"{library} (compiled into the wheel by {name})\n"
                             + texts.cite(c_files, c_dir))
+    codecs = [p for p in meta["packages"] if p["name"] == CODECS]
+    if codecs:
+        crate = os.path.dirname(codecs[0]["manifest_path"])
+        for library, (what, files, statement) in VENDORED.items():
+            libraries.append(library.split(" (")[0])
+            sections.append(f"{library} (C library compiled into the wheel by {CODECS}' "
+                            f"build.rs: {what})\n" + (f"  {statement}\n" if statement else "")
+                            + texts.cite([os.path.join(crate, f) for f in files], crate))
+        for library, (where, files, statement) in PORTED.items():
+            sections.append(f"{library} (algorithms ported into {where})\n  {statement}\n"
+                            + texts.cite([os.path.join(crate, f) for f in files], crate))
     body = "".join(f"{RULE}[{number}]\n\n{text}\n" for text, number in texts.numbers.items())
     out = (f"Third-party software in {ROOT} binary distributions\n"
            f"({len(linked)} Rust crates and the C / C++ libraries {', '.join(libraries)}).\n"

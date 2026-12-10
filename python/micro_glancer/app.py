@@ -114,7 +114,8 @@ class LayerPanel(QWidget):
         self._filling = True
         names = [("    " if l["follows"] is not None else "")
                  + ("labels: " if l["label"] else "")
-                 + (os.path.basename(l["path"].rstrip("/\\")) or l["path"]) for l in layers]
+                 + (os.path.basename(l["path"].rstrip("/\\")) or l["path"])
+                 + (f": {l['part_name']}" if l.get("part_name") else "") for l in layers]
         if [self.list.item(k).text() for k in range(self.list.count())] != names:
             self.list.clear()
             for name, l in zip(names, layers):
