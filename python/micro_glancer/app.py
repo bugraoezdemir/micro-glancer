@@ -8,10 +8,13 @@
 - Left: the layers (shown or not, the current one, its opacity; remove it, put it back
   where its image places it).
 - Right: the current layer's channels with the histogram (micro_glancer.panel): contrast,
-  surface level and opacity curve adjusted on it.
-- Bottom: the current layer's planes (z, t, ...) as sliders.
+  surface level and opacity curve adjusted on it; below it the current layer's image:
+  shape, pixel sizes in z, y, x with units, physical size (micro_glancer.info).
+- Bottom: the current layer's planes (z, t, ...) as sliders; for a plate, the field shown
+  and "pack wells" (the rows and columns without a well that holds images left out).
 - Status bar: the current layer, its plane, level and transform, the values under the
-  pointer, errors.
+  pointer, errors. A message stays for a few seconds; while an image opens (on a
+  background thread, so the window stays usable), its progress.
 
 Folders and .zip / .ozx files dropped on the window open as layers. The keys of the
 viewer widget work too (Help > Keys).
@@ -22,22 +25,27 @@ import functools
 import math
 import os
 import sys
+import time
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog,
                              QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow,
-                             QMenu, QMessageBox, QPushButton, QSlider, QSpinBox, QToolBar,
-                             QVBoxLayout, QWidget)
+                             QMenu, QMessageBox, QProgressBar, QPushButton, QSlider,
+                             QSpinBox, QToolBar, QVBoxLayout, QWidget)
 
-from . import ERRORS
+from . import ERRORS, one_dataset
 from .contents import ContentsPanel, open_node
 from .controls import ViewBar
+from .info import ImagePanel
 from .panel import ChannelPanel
 from .qt import ViewerWidget
 
+NOTE_SECONDS = 8      # how long a message stays in the status bar
+
 KEYS = """Mouse: drag pans, the wheel zooms at the pointer.
-F fits the image; Page Up / Page Down move through z (with Shift: t).
+F fits the image; Page Up / Page Down move through z (with Shift: t); B shows a scale
+bar.
 Shift + wheel turns the view; [ and ] turn it by 90 degrees; 0 turns it back.
 Volumes: Alt + drag turns the plane through the volume; 1, 2, 3 look along z, y, x;
 I switches smooth (trilinear) sampling.
@@ -67,6 +75,14 @@ def _guarded(method):
         except ERRORS as exc:  # noqa: BLE001 (a Rust panic too)
             self.note(str(exc))
     return run
+
+
+def _plane_text(index, size) -> str:
+    """A plane axis's readout: "k / last", or where the shared z lies outside the
+    layer's planes (another layer's z), that it is outside them."""
+    if index < -0.5 or index > size - 0.5:
+        return f"outside 0..{size - 1}"
+    return f"{round(index)} / {size - 1}"
 
 
 def _turn_and_shift(m):
@@ -200,7 +216,8 @@ class PlanePanel(QWidget):
 
     def refresh(self):
         v = self.window.view.viewer
-        pos = v.position if v.layers else []
+        # an axis of one index has nothing to move along: no slider
+        pos = [p for p in (v.position if v.layers else []) if p[2] > 1]
         axes = [(n, s) for n, _, s in pos]
         plate = v.plate() if v.layers and v.layers[v.current]["plate"] else None
         if plate:
@@ -228,9 +245,14 @@ class PlanePanel(QWidget):
                     spin.valueChanged.connect(self._field)
                     row.addWidget(QLabel("field"))
                     row.addWidget(spin)
+                    pack = QCheckBox("pack wells")
+                    pack.setToolTip("leave out the plate's rows and columns without a well "
+                                    "that holds images, so the wells sit side by side")
+                    pack.toggled.connect(self._packed)
+                    row.addWidget(pack)
                     row.addStretch(1)
                     self.lay.addLayout(row)
-                    self._rows[name] = (spin, None)
+                    self._rows[name] = (spin, pack)
                     continue
                 slider = QSlider(Qt.Orientation.Horizontal)
                 slider.setRange(0, max(size - 1, 0))
@@ -248,19 +270,32 @@ class PlanePanel(QWidget):
             slider.blockSignals(True)
             slider.setValue(round(index))
             slider.blockSignals(False)
-            label.setText(f"{round(index)} / {size - 1}")
+            label.setText(_plane_text(index, size))
         if plate:
-            spin = self._rows["field"][0]
-            spin.blockSignals(True)
-            spin.setValue(-1 if plate["field"] is None else plate["field"])
-            spin.blockSignals(False)
+            spin, pack = self._rows["field"]
+            for widget, set_value in ((spin, lambda: spin.setValue(
+                    -1 if plate["field"] is None else plate["field"])),
+                    (pack, lambda: pack.setChecked(plate["packed"]))):
+                widget.blockSignals(True)
+                set_value()
+                widget.blockSignals(False)
 
     def _field(self, value):
+        self._reopen(lambda v: v.set_field(None if int(value) < 0 else int(value)))
+
+    def _packed(self, on):
+        self._reopen(lambda v: v.set_packed(bool(on)))
+
+    def _reopen(self, step):
+        """A plate opens again (its field, its packing): the pointer waits meanwhile."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            self.window.view.viewer.set_field(None if int(value) < 0 else int(value))
+            step(self.window.view.viewer)
         except ERRORS as exc:  # noqa: BLE001 (see _guarded)
             self.window.note(str(exc))
             return
+        finally:
+            QApplication.restoreOverrideCursor()
         self.window.view._changed()
 
     def _moved(self, name, value):
@@ -292,9 +327,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(centre)
         self._pick = ""
         self._note = ""
+        self._note_until = None         # when the note goes (None: while it holds)
+        self._opening = None            # the name of the image opening in the background
         # docks
         self.layer_panel = LayerPanel(self)
         self.channel_panel = ChannelPanel(self.view)
+        self.info_panel = ImagePanel(self.view, note=self.note)
         self.plane_panel = PlanePanel(self)
         self.contents = ContentsPanel()
         self.contents.activated.connect(self._open_node)
@@ -302,6 +340,7 @@ class MainWindow(QMainWindow):
                 ("Contents", self.contents, Qt.DockWidgetArea.LeftDockWidgetArea),
                 ("Layers", self.layer_panel, Qt.DockWidgetArea.LeftDockWidgetArea),
                 ("Channels", self.channel_panel, Qt.DockWidgetArea.RightDockWidgetArea),
+                ("Image", self.info_panel, Qt.DockWidgetArea.RightDockWidgetArea),
                 ("Planes", self.plane_panel, Qt.DockWidgetArea.BottomDockWidgetArea)):
             dock = QDockWidget(title, self)
             dock.setObjectName(title)
@@ -312,6 +351,12 @@ class MainWindow(QMainWindow):
         self._menu()
         self.status = QLabel()
         self.statusBar().addWidget(self.status, 1)
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(220)
+        self.progress.setTextVisible(True)
+        self.progress.hide()
+        self.statusBar().addPermanentWidget(self.progress)
+        self.view.opening.connect(self._open_progress)
         # what follows the view
         self.view.viewChanged.connect(self._view_changed)
         self.view.picked.connect(self._picked)
@@ -353,6 +398,9 @@ class MainWindow(QMainWindow):
             group.addAction(act)
             self.orient[name.lower()] = act
         self.orient["xy"].setChecked(True)
+        self.scale_bar = self._action(bar, "Scale bar", self._scale_bar,
+                                      "a scale bar in the image's bottom-right corner (B)",
+                                      checkable=True)
         bar.addSeparator()
         self.linked = self._action(bar, "Linked", self._linked,
                                    "the plane, YZ, XZ and the projection in quarters (L)",
@@ -392,21 +440,71 @@ class MainWindow(QMainWindow):
         self._action(help_menu, "&Keys", lambda: QMessageBox.information(self, "Keys", KEYS))
 
     # ------------------------------------------------------------------ opening
-    def open_paths(self, paths, add=False):
-        for k, path in enumerate(paths):
-            if k == 0 and not add:
-                self.view.open(path)
-                self.contents.show_tree(path)
-            else:
+    def open_paths(self, paths, add=False, wait=False):
+        """Open (or with ``add``, add on top) the one dataset ``paths`` make up (decision
+        V-12): several files are accepted only when one of them reads the others (an OME
+        companion's TIFFs, a Leica XLEF's XLIFs); several datasets are refused.
+
+        It is read on a background thread, its progress in the status bar, so the window
+        stays usable while a large plate opens; ``wait``: here, before returning."""
+        path = one_dataset(paths) if len(paths) > 1 else str(paths[0])
+        self._pick = ""
+        self.note("")
+        if wait:
+            if add:
                 self.view.add(path)
+            else:
+                self.view.open(path)
+            self._opened(path, add)
+            return
+        self._opening = os.path.basename(path.rstrip("/\\")) or path
+        self.note(f"opening {self._opening}: reading the file ... (the window stays usable)",
+                  hold=True)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.view.open_in_background(path, done=functools.partial(self._open_finished,
+                                                                  path, add), add=add)
+
+    def _open_progress(self, done, total):
+        """An open's progress: images read of how many (0 of 0: the file itself)."""
+        if total:
+            self.progress.setRange(0, total)
+            self.progress.setValue(done)
+            self.progress.setFormat(f"{done} / {total} images")
+            self.note(f"opening {self._opening}: {done} of {total} images read "
+                      "(the window stays usable)", hold=True)
+
+    def _open_finished(self, path, add, error):
+        name, self._opening = self._opening, None
+        self.progress.hide()
+        if error is not None:
+            self.note(f"{name}: {error}")
+            return
+        self._opened(path, add)
+        self.note(f"opened {name}")
+
+    @_guarded
+    def _opened(self, path, add):
+        """What follows opening ``path`` (as the only layer, or with ``add`` on top)."""
+        if not add:
+            v = self.view.viewer
+            if any(lay.get("file") is not None for lay in v.layers):
+                self.contents.show_file(v, path)        # a microscope's own file
+            else:
+                self.contents.show_tree(path)
         self._first_colours()
-        self.setWindowTitle("micro-glancer: " + "  +  ".join(
-            os.path.basename(str(p).rstrip("/\\")) for p in paths))
+        names = [os.path.basename(str(lay["path"]).rstrip("/\\"))
+                 for lay in self.view.viewer.layers]
+        self.setWindowTitle("micro-glancer: " + "  +  ".join(dict.fromkeys(names)))
         self._view_changed()
 
     @_guarded
     def _open_node(self, node):
-        """A node of the Contents panel (see contents.open_node)."""
+        """A node of the Contents panel (see contents.open_node); a related dataset opens
+        in the background as a layer on top."""
+        if node["kind"] == "related":
+            self.open_paths([node["path"]], add=True)
+            return
         done = open_node(self.view.viewer, node)
         self.view._changed()
         self.note(done)
@@ -466,6 +564,9 @@ class MainWindow(QMainWindow):
     def _orient(self, name):
         self._apply(lambda v: v.set_orientation(name))
 
+    def _scale_bar(self, on):
+        self._apply(lambda v: setattr(v, "scale_bar", on))
+
     def _linked(self, on):
         self._apply(lambda v: setattr(v, "linked", on))
 
@@ -497,7 +598,8 @@ class MainWindow(QMainWindow):
         self.layer_panel.refresh()
         self.plane_panel.refresh()
         # the toolbar shows what the keys changed
-        for widget, value in ((self.linked, v.linked), (self.projected, v.mip)):
+        for widget, value in ((self.linked, v.linked), (self.projected, v.mip),
+                              (self.scale_bar, v.scale_bar)):
             widget.blockSignals(True)
             widget.setChecked(value)
             widget.blockSignals(False)
@@ -520,9 +622,16 @@ class MainWindow(QMainWindow):
             act.blockSignals(False)
         self._show()
 
-    def note(self, text):
+    def note(self, text, hold=False):
+        """A message in the status bar for a few seconds (``hold``: until the next)."""
         self._note = text
+        self._note_until = None if hold else time.monotonic() + NOTE_SECONDS
         self._show()
+
+    def _current_note(self):
+        if self._note_until is not None and time.monotonic() > self._note_until:
+            self._note = ""
+        return self._note
 
     @_guarded
     def _picked(self, p):
@@ -554,10 +663,10 @@ class MainWindow(QMainWindow):
             return
         layers = v.layers
         if not layers:
-            self.status.setText(self._note or "File > Open (or drop an image here)")
+            self.status.setText(self._current_note() or "File > Open (or drop an image here)")
             return
         cur = layers[v.current]
-        pos = "  ".join(f"{n}={round(i)}/{s}" for n, i, s in cur["position"])
+        pos = "  ".join(f"{n} {_plane_text(i, s)}" for n, i, s in cur["position"] if s > 1)
         level = self.view.last_stats[3]
         pending = self.view.last_stats[2]
         err = f"  error: {v.error}" if v.error else ""
@@ -567,7 +676,7 @@ class MainWindow(QMainWindow):
             view += f"projection {v.projection}  "
         self.status.setText(f"{which}{pos}  level {level}  pending {pending}  {view}"
                             f"{_turn_and_shift(cur['transform'])}  {self._pick}{err}"
-                            f"  {self._note}")
+                            f"  {self._current_note()}")
 
 
 def main(argv=None) -> int:

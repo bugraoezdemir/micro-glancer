@@ -108,6 +108,13 @@ pub struct LayerState {
     /// A plate: the field shown in every well (-1: every field at its position).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<i64>,
+    /// A plate: its rows and columns without a well holding images left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed: Option<bool>,
+    /// How its zoomed-out levels are made online ("off", "stride", "mean"); absent: the
+    /// default (see `Downsample`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downsample: Option<crate::Downsample>,
     /// A file read through microgate: the group of its images this layer shows (one
     /// layer per group); absent: every group, each a layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +251,8 @@ impl ViewState {
                             p.field as i64
                         }
                     }),
+                    packed: l.plate().and_then(|p| p.packed.then_some(true)),
+                    downsample: l.source().overview.chosen,
                     visible: Some(l.visible),
                     opacity: Some(l.opacity),
                     interpolation: l
@@ -434,6 +443,10 @@ fn apply_layer(
             v.set_field(i, f)?;
         }
     }
+    if v.layer(i)?.plate().is_some() {
+        v.set_packed(i, s.packed.unwrap_or(false))?;
+    }
+    v.set_downsample(i, s.downsample)?;
     let l = v.layer(i)?;
     let n = l.channels().len();
     if s.channels.len() > n {

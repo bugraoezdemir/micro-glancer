@@ -25,6 +25,10 @@
 //! again per plane (386 ms per step on a 96^3-chunked volume zoomed in); from the units it
 //! is a copy. Same budget, same eviction.
 //!
+//! An array without a storage grid (a plate's fields put together) has no chunks to align
+//! to: its tile's block spans the channels shown instead ([`across_channels`]), so the
+//! channels of a field are read in one go and the other channels' tiles come from here.
+//!
 //! Two threads wanting the same block wait for one decode (a `OnceLock` per block).
 
 use std::collections::HashMap;
@@ -32,7 +36,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use microgate::arrays::SourceRef;
 
-use crate::source::read_region;
+use crate::source::{read_region, read_region_threads};
 
 /// The largest block decoded for a tile.
 pub const BLOCK_MAX: u64 = 64 << 20;
@@ -85,6 +89,34 @@ fn block_of(
         b0[i] = start[i] / g * g;
         b1[i] = (stop[i].div_ceil(g) * g).min(shape[i]);
     }
+    let bytes = b0.iter().zip(&b1).map(|(a, b)| b - a).product::<u64>() * item;
+    (bytes <= BLOCK_MAX && (b0 != start || b1 != stop)).then_some((b0, b1))
+}
+
+/// For an array without a storage grid (a plate's fields put together, read through
+/// micro-reader): the region `start .. stop` over the channels `lo .. hi` along `axis`
+/// (`channels`), when it holds more than one channel and fits [`BLOCK_MAX`]. A field's
+/// channels are pages of one file: read at once, the file is opened and its pages listed
+/// once for all of them (measured 2026-12-11 on a Columbus plate of 10,640 fields, 8
+/// threads: 2.23 ms per field for 4 channels together, 4 x 1.46 ms one by one).
+fn across_channels(
+    array: &SourceRef,
+    start: &[u64],
+    stop: &[u64],
+    channels: Option<(usize, u64, u64)>,
+) -> Option<(Vec<u64>, Vec<u64>)> {
+    let (axis, lo, hi) = channels?;
+    if array.grid().is_some() || axis >= start.len() || hi <= lo + 1 {
+        return None;
+    }
+    let hi = hi.min(array.shape()[axis]);
+    if start[axis] < lo || stop[axis] > hi {
+        return None;
+    }
+    let (mut b0, mut b1) = (start.to_vec(), stop.to_vec());
+    b0[axis] = lo;
+    b1[axis] = hi;
+    let item = array.dtype().size() as u64;
     let bytes = b0.iter().zip(&b1).map(|(a, b)| b - a).product::<u64>() * item;
     (bytes <= BLOCK_MAX && (b0 != start || b1 != stop)).then_some((b0, b1))
 }
@@ -179,12 +211,23 @@ impl Blocks {
         start: &[u64],
         stop: &[u64],
         spatial: usize,
+        channels: Option<(usize, u64, u64)>,
     ) -> Result<Vec<u8>, String> {
-        let Some((b0, b1)) = block_of(array, start, stop, spatial) else {
-            return read_region(array.as_ref(), start, stop).map_err(|e| e.0);
+        // a block over the channels is read on as many threads as it holds channels: the
+        // loader's workers that would each have read one of them wait for it instead
+        let (b0, b1, threads) = match block_of(array, start, stop, spatial) {
+            Some((b0, b1)) => (b0, b1, 1),
+            None => match across_channels(array, start, stop, channels) {
+                Some((b0, b1)) => {
+                    let (axis, ..) = channels.expect("channels");
+                    let n = (b1[axis] - b0[axis]) as usize;
+                    (b0, b1, n)
+                }
+                None => return read_region(array.as_ref(), start, stop).map_err(|e| e.0),
+            },
         };
         let item = array.dtype().size();
-        let block = self.block(gen, array, &b0, &b1)?;
+        let block = self.block(gen, array, &b0, &b1, threads)?;
         Ok(cut(&block, &b0, &b1, start, stop, item))
     }
 
@@ -213,7 +256,7 @@ impl Blocks {
         loop {
             let u0: Vec<u64> = (0..n).map(|i| at[i] * unit[i]).collect();
             let u1: Vec<u64> = (0..n).map(|i| (u0[i] + unit[i]).min(shape[i])).collect();
-            let block = self.block(gen, array, &u0, &u1)?;
+            let block = self.block(gen, array, &u0, &u1, 1)?;
             let s: Vec<u64> = (0..n).map(|i| start[i].max(u0[i])).collect();
             let e: Vec<u64> = (0..n).map(|i| stop[i].min(u1[i])).collect();
             paste(&block, &u0, &u1, &mut out, start, &size, &s, &e, item);
@@ -242,6 +285,7 @@ impl Blocks {
         array: &SourceRef,
         b0: &[u64],
         b1: &[u64],
+        threads: usize,
     ) -> Result<Arc<Vec<u8>>, String> {
         let item = array.dtype().size();
         let key: Key = (
@@ -270,7 +314,7 @@ impl Blocks {
         };
         let block = slot
             .get_or_init(|| {
-                read_region(array.as_ref(), b0, b1)
+                read_region_threads(array.as_ref(), b0, b1, threads)
                     .map(Arc::new)
                     .map_err(|e| e.0)
             })

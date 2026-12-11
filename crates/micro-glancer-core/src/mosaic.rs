@@ -249,6 +249,8 @@ pub struct Member {
     pub paths: Vec<String>,
     pub omero: Option<serde_json::Value>,
     pub version: String,
+    /// per axis, its unit (see `Source::units`)
+    pub units: Vec<Option<String>>,
     pub arrays: Vec<SourceRef>,
     pub matrices: Vec<Matrix>,
 }
@@ -292,10 +294,11 @@ pub fn open_member(
         name: name.to_string(),
         rel: rel.to_string(),
         axes,
-        roles: crate::source::axis_roles(ms),
+        roles: crate::source::axis_roles(ms, arrays[0].shape()),
         paths: ms.levels.iter().map(|lv| lv.path.clone()).collect(),
         omero: image.omero.clone(),
         version: image.version.clone(),
+        units: ms.axes.iter().map(|a| a.unit.clone()).collect(),
         arrays,
         matrices,
     })
@@ -531,6 +534,57 @@ impl Placed {
 /// A shared mosaic array.
 pub fn mosaic_array(a: MosaicArray) -> SourceRef {
     Arc::new(a)
+}
+
+/// The mosaic of `pieces` (each its array as stored, before any cast, at its corner (y, x))
+/// thinned to every `f`-th pixel in y and x and every `fz`-th along `z`: grid pixel `k` of
+/// the result is grid pixel `f k` of the mosaic. Each piece keeps the pixels that fall on
+/// that grid, read as dyna's stepped view of the piece (a file's image reads only the
+/// rows and tiles that hold them, see microgate's `ImageSource::stepped`), then cast to
+/// `dtype`. `lead` and `size` are the mosaic's leading axes and its (y, x) size.
+pub fn strided(
+    pieces: &[(SourceRef, [u64; 2])],
+    lead: &[u64],
+    size: [u64; 2],
+    (z, fz): (Option<usize>, u64),
+    f: u64,
+    dtype: DType,
+) -> Result<SourceRef, String> {
+    let n = lead.len() + 2;
+    let mut out = Vec::with_capacity(pieces.len());
+    for (a, at) in pieces {
+        let s = a.shape().to_vec();
+        // the piece's first pixel on the grid of f: its offset from the piece's corner
+        let phase = [(f - at[0] % f) % f, (f - at[1] % f) % f];
+        if phase[0] >= s[n - 2] || phase[1] >= s[n - 1] {
+            continue;
+        }
+        let mut start = vec![0u64; n];
+        let mut step = vec![1u64; n];
+        start[n - 2] = phase[0];
+        start[n - 1] = phase[1];
+        step[n - 2] = f;
+        step[n - 1] = f;
+        if let Some(z) = z {
+            step[z] = fz.max(1);
+        }
+        let mut v =
+            microgate::arrays::sliced(a.clone(), &start, &s, &step).map_err(|e| e.to_string())?;
+        if v.dtype() != dtype {
+            v = Arc::new(microgate::arrays::Cast::new(v, dtype).map_err(|e| e.to_string())?);
+        }
+        out.push((v, [(at[0] + phase[0]) / f, (at[1] + phase[1]) / f]));
+    }
+    let mut lead = lead.to_vec();
+    if let Some(z) = z {
+        lead[z] = lead[z].div_ceil(fz.max(1));
+    }
+    Ok(mosaic_array(MosaicArray::new(
+        out,
+        lead,
+        [size[0].div_ceil(f), size[1].div_ceil(f)],
+        dtype,
+    )))
 }
 
 #[cfg(test)]

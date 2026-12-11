@@ -1291,7 +1291,7 @@ dependencies = [
 [[package]]
 name = "micro-reader"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/micro-reader?rev=194acd68cf0f1fdad38dc13fec7566ab88070e5b#194acd68cf0f1fdad38dc13fec7566ab88070e5b"
+source = "git+https://github.com/bugraoezdemir/micro-reader?rev=cb6f2d949991299051e716a5f3995883d46c29ac#cb6f2d949991299051e716a5f3995883d46c29ac"
 dependencies = [
  "micro-reader-codecs",
  "micro-reader-formats",
@@ -1301,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "micro-reader-codecs"
 version = "0.0.8"
-source = "git+https://github.com/bugraoezdemir/micro-reader?rev=194acd68cf0f1fdad38dc13fec7566ab88070e5b#194acd68cf0f1fdad38dc13fec7566ab88070e5b"
+source = "git+https://github.com/bugraoezdemir/micro-reader?rev=cb6f2d949991299051e716a5f3995883d46c29ac#cb6f2d949991299051e716a5f3995883d46c29ac"
 dependencies = [
  "bzip2",
  "cc",
@@ -1322,7 +1322,7 @@ dependencies = [
 [[package]]
 name = "micro-reader-formats"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/micro-reader?rev=194acd68cf0f1fdad38dc13fec7566ab88070e5b#194acd68cf0f1fdad38dc13fec7566ab88070e5b"
+source = "git+https://github.com/bugraoezdemir/micro-reader?rev=cb6f2d949991299051e716a5f3995883d46c29ac#cb6f2d949991299051e716a5f3995883d46c29ac"
 dependencies = [
  "memmap2",
  "miniz_oxide 0.8.9",
@@ -1334,7 +1334,7 @@ dependencies = [
 [[package]]
 name = "microgate"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/microgate?rev=34cb1c0b5f948ddf603b167e5ff037ee47b2b306#34cb1c0b5f948ddf603b167e5ff037ee47b2b306"
+source = "git+https://github.com/bugraoezdemir/microgate?rev=6193d893ca49ce1b4f568bec59e88614bc4f552c#6193d893ca49ce1b4f568bec59e88614bc4f552c"
 dependencies = [
  "dyna-zarr-arrays",
  "dyna-zarr-transforms",

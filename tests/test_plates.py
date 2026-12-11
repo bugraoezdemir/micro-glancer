@@ -193,3 +193,58 @@ def test_a_plates_transform_is_not_saved(plate):
     v.move_layer(5, 0)
     with pytest.raises(ViewerError, match="open a field"):
         save_transform(v)
+
+
+@pytest.fixture(scope="module")
+def sparse(tmp_path_factory):
+    """Two wells, A1 and C4, on a plate of 4 rows and 5 columns: one field each."""
+    root = str(tmp_path_factory.mktemp("sparse") / "sparse.ome.zarr")
+    wells = []
+    for k, (path, r, c) in enumerate((("A/1", 0, 0), ("C/4", 2, 3))):
+        pyr = ozp.Pyramid().from_arrays([_field(k, 0)], axis_order="yx",
+                                        scales=[[1.0, 1.0]], version="0.5")
+        ozp.IO().write_pyramid(pyr, os.path.join(root, path, "0"), overwrite=True)
+        _group(os.path.join(root, path), {"ome": {"version": "0.5", "well": {
+            "images": [{"path": "0"}]}}})
+        wells.append({"path": path, "rowIndex": r, "columnIndex": c})
+    for row in "AC":
+        _group(os.path.join(root, row), {})
+    _group(root, {"ome": {"version": "0.5", "plate": {
+        "name": "sparse", "rows": [{"name": n} for n in "ABCD"],
+        "columns": [{"name": str(i)} for i in range(1, 6)], "wells": wells}}})
+    return root
+
+
+def test_packed_wells(sparse):
+    """Packed, the rows and columns without a well that holds images are left out: A1
+    and C4 of a 4 x 5 plate sit side by side on a 2 x 2 grid; the view state keeps it."""
+    v = Viewer.offscreen(2 * PX, 2 * PY)
+    v.open(sparse)
+    info = v.plate()
+    assert info["grid"] == (4, 5) and info["shown"] == (4, 5) and not info["packed"]
+    assert v.image["levels"][0]["shape"][-2:] == [4 * PY, 5 * PX]
+    v.set_contrast(0.0, 4000.0)
+    v.set_packed(True)
+    info = v.plate()
+    assert info["packed"] and info["shown"] == (2, 2) and info["grid"] == (4, 5)
+    assert {w["name"]: w["cell"] for w in info["wells"]} == {"A1": (0, 0), "C4": (1, 1)}
+    assert {w["name"]: (w["row"], w["column"]) for w in info["wells"]} == {
+        "A1": (0, 0), "C4": (2, 3)}
+    assert v.image["levels"][0]["shape"][-2:] == [2 * PY, 2 * PX]
+    assert (v.channels[0]["lo"], v.channels[0]["hi"]) == (0.0, 4000.0)  # the channels stay
+    v.look_at((2 * PX - 1) / 2, (2 * PY - 1) / 2, 1.0)
+    v.settle(30.0)
+    want = np.zeros((2 * PY, 2 * PX), "uint16")
+    want[:FH, :FW] = _field(0, 0)
+    want[PY:PY + FH, PX:PX + FW] = _field(1, 0)
+    _check(v, want, 1)
+    assert v.pick(PX + 10.5, PY + 10.5)["well"] == ("C4", "C/4/0")
+    assert v.pick(PX + 10.5, 10.5)["well"] is None               # no well in that cell
+    state = v.view_state()
+    assert json.loads(state)["layers"][0]["packed"] is True
+    w = Viewer.offscreen(2 * PX, 2 * PY)
+    w.set_view_state(state)
+    assert w.plate()["packed"]
+    v.set_packed(False)
+    assert v.plate()["shown"] == (4, 5) and not v.plate()["packed"]
+    assert "packed" not in json.loads(v.view_state())["layers"][0]

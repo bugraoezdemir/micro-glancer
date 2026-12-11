@@ -29,6 +29,7 @@ mod luts;
 pub mod mosaic;
 pub mod placement;
 pub mod plate;
+mod scalebar;
 mod source;
 mod tiles;
 mod view;
@@ -45,7 +46,10 @@ use loader::{Loaded, Loader, Request};
 pub use luts::NAMES as COLOUR_MAPS;
 pub use raw_window_handle;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
-pub use source::{Affine2, ChannelInfo, Level, Progress, Source, Texel, ALL_FIELDS};
+pub use source::{
+    one_dataset, related_sets, Affine2, ChannelInfo, Choices, Downsample, FileFacts, Level,
+    Overview, Progress, Source, Texel, ALL_FIELDS,
+};
 use tiles::{Cache, TileKey, TILE};
 pub use view::{parse_transform, ViewState};
 
@@ -426,6 +430,14 @@ impl Layer {
         self.source.plate.as_ref().map_or(0, |p| p.field)
     }
 
+    /// How the layer was opened: its plate's wells packed, its levels made online.
+    pub fn choices(&self) -> Choices {
+        Choices {
+            packed: self.source.plate.as_ref().is_some_and(|p| p.packed),
+            downsample: self.source.overview.chosen,
+        }
+    }
+
     /// A well or collection layer's images, each at its position (None otherwise).
     pub fn members(&self) -> Option<&mosaic::Placed> {
         self.source.members.as_ref()
@@ -771,6 +783,13 @@ impl Layer {
         let h = (lv.height - ty).min(TILE as u64);
         let w = (lv.width - tx).min(TILE as u64);
         let (start, stop) = self.source.region(plane, k.channel as usize, ty, tx, h, w);
+        // the channels shown, as one span (blocks of arrays without a grid cover them)
+        let shown = (0..self.channels.len()).filter(|&c| self.channels[c].visible);
+        let channels = self.source.channel_axis.and_then(|axis| {
+            let lo = shown.clone().min()?.min(k.channel as usize) as u64;
+            let hi = shown.max()?.max(k.channel as usize) as u64 + 1;
+            Some((axis, lo, hi))
+        });
         Request {
             key: k,
             gen: 0,
@@ -782,6 +801,7 @@ impl Layer {
             } else {
                 None
             },
+            channels,
         }
     }
 
@@ -886,6 +906,7 @@ impl Layer {
             start,
             stop,
             unit: None,
+            channels: None,
         }
     }
 
@@ -1665,6 +1686,8 @@ pub struct Viewer {
     /// Linked views: the main view, its YZ and XZ companions and the projection, in
     /// quarters of the target.
     linked: bool,
+    /// The scale bar on the image (decision V-13), off by default.
+    scale_bar: bool,
     /// The main view shows the projection instead of the plane.
     mip: bool,
     /// What projections show, the volume's opacity per voxel, and whether they are
@@ -1764,6 +1787,7 @@ impl Viewer {
             moved_before_frame: 0,
             deferred: false,
             linked: false,
+            scale_bar: false,
             mip: false,
             projection: Projection::Mip,
             density: 0.05,
@@ -1895,16 +1919,25 @@ impl Viewer {
         self.rebalance()
     }
 
-    /// Open the image at `path` (a folder, or a .zip / .ozx) as the only layer: fit it
-    /// into the target, looking along z.
+    /// Open the image at `path` (a folder, or a .zip / .ozx, or a file micro-reader reads)
+    /// as the only layer: fit it into the target, looking along z, as a plane (no
+    /// projection, no linked views).
     pub fn open(&mut self, path: &Path) -> Result<(), ViewerError> {
         while !self.layers.is_empty() {
             self.remove(self.layers.len() - 1);
         }
-        self.camera = Camera::new();
+        self.fresh_view();
         self.add(path)?;
         self.fit();
         Ok(())
+    }
+
+    /// The view a newly opened image starts with: looking along z at a plane, no
+    /// projection and no linked views.
+    fn fresh_view(&mut self) {
+        self.camera = Camera::new();
+        self.mip = false;
+        self.linked = false;
     }
 
     /// Add the image at `path` as a new layer on top (channels from its metadata:
@@ -1928,7 +1961,7 @@ impl Viewer {
         while !self.layers.is_empty() {
             self.remove(self.layers.len() - 1);
         }
-        self.camera = Camera::new();
+        self.fresh_view();
         self.add_opened(opened)?;
         self.fit();
         Ok(())
@@ -2125,24 +2158,58 @@ impl Viewer {
     /// channels (when their number is the same), plane, visibility, opacity and sampling
     /// stay.
     pub fn reload(&mut self, i: usize) -> Result<(), ViewerError> {
-        let field = self.layer(i)?.field();
-        self.reopen(i, field)
+        let l = self.layer(i)?;
+        self.reopen(i, l.field(), l.choices())
     }
 
     /// Show field `field` of every well of plate layer `i` ([`ALL_FIELDS`]: every field
     /// at its position; its channels, plane, visibility and opacity stay).
     pub fn set_field(&mut self, i: usize, field: usize) -> Result<(), ViewerError> {
-        if self.layer(i)?.source.plate.is_none() {
+        let l = self.layer(i)?;
+        if l.source.plate.is_none() {
             return Err(verr(format!("layer {i} is not a plate")));
         }
-        self.reopen(i, field)
+        self.reopen(i, field, l.choices())
     }
 
-    fn reopen(&mut self, i: usize, field: usize) -> Result<(), ViewerError> {
-        let (path, channels, position, visible, opacity, linear) = {
+    /// Make layer `i`'s zoomed-out levels online by `how` (None: the default, stride
+    /// where its stored levels stop above the overview size; see [`Downsample`]); it
+    /// opens again (its channels, plane, visibility and opacity stay).
+    pub fn set_downsample(&mut self, i: usize, how: Option<Downsample>) -> Result<(), ViewerError> {
+        let l = self.layer(i)?;
+        if l.source.overview.chosen == how {
+            return Ok(());
+        }
+        let choices = Choices {
+            downsample: how,
+            ..l.choices()
+        };
+        self.reopen(i, l.field(), choices)
+    }
+
+    /// Show plate layer `i` with its wells packed (the rows and columns without a well
+    /// that holds images left out, so the wells sit side by side) or on the plate's own
+    /// grid; it opens again (its channels, plane, visibility and opacity stay).
+    pub fn set_packed(&mut self, i: usize, packed: bool) -> Result<(), ViewerError> {
+        let l = self.layer(i)?;
+        let field = match &l.source.plate {
+            Some(p) if p.packed == packed => return Ok(()),
+            Some(p) => p.field,
+            None => return Err(verr(format!("layer {i} is not a plate"))),
+        };
+        let choices = Choices {
+            packed,
+            ..l.choices()
+        };
+        self.reopen(i, field, choices)
+    }
+
+    fn reopen(&mut self, i: usize, field: usize, choices: Choices) -> Result<(), ViewerError> {
+        let (path, part, channels, position, visible, opacity, linear) = {
             let l = self.layer(i)?;
             (
                 l.path.clone(),
+                l.source.part,
                 l.channels.clone(),
                 l.position(),
                 l.visible,
@@ -2151,7 +2218,13 @@ impl Viewer {
             )
         };
         let current = self.current;
-        let n = self.add_field(&path, field)?;
+        let n = self.add_opened(Opened::open_with(
+            &path,
+            field,
+            part,
+            choices,
+            &Progress::default(),
+        )?)?;
         let fresh = self.layers.remove(n);
         self.layers.insert(i + 1, fresh);
         self.remove(i);
@@ -2672,9 +2745,34 @@ impl Viewer {
             .position(|v| std::ptr::eq(v, w))
             .unwrap_or(0);
         let e = p.well_extent(wi);
-        let (cy, cx) = (w.row as u64 * p.pitch[0], w.column as u64 * p.pitch[1]);
+        let [r, c] = p.cells.get(wi).copied().unwrap_or([w.row, w.column]);
+        let (cy, cx) = (r as u64 * p.pitch[0], c as u64 * p.pitch[1]);
         let (y0, x0) = ((cy + e[0]) as f64 - 0.5, (cx + e[1]) as f64 - 0.5);
         let (y1, x1) = ((cy + e[2]) as f64 - 0.5, (cx + e[3]) as f64 - 0.5);
+        let lv = &l.source.levels[0];
+        let points: Vec<V3> = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+            .iter()
+            .map(|&(x, y)| l.transform.apply(lv.to_world3.apply([x, y, 0.0])))
+            .collect();
+        self.fit_points(&points);
+        Ok(())
+    }
+
+    /// Show member `k` of a well or collection layer `i` (see [`Layer::members`]) whole,
+    /// centred: an image of a file's group, at its position.
+    pub fn show_member(&mut self, i: usize, k: usize) -> Result<(), ViewerError> {
+        let l = self.layer(i)?;
+        let m = l
+            .members()
+            .ok_or_else(|| verr(format!("layer {i} has no members")))?;
+        let r = m.rects.get(k).ok_or_else(|| {
+            verr(format!(
+                "no member {k} in layer {i} ({} members)",
+                m.rects.len()
+            ))
+        })?;
+        let (y0, x0) = (r[0] as f64 - 0.5, r[1] as f64 - 0.5);
+        let (y1, x1) = (r[2] as f64 - 0.5, r[3] as f64 - 0.5);
         let lv = &l.source.levels[0];
         let points: Vec<V3> = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
             .iter()
@@ -3063,6 +3161,40 @@ impl Viewer {
         self.moved();
     }
 
+    /// Whether the scale bar is drawn (see `scalebar.rs`).
+    pub fn scale_bar(&self) -> bool {
+        self.scale_bar
+    }
+
+    /// Draw a scale bar of a round length with its label in the main view's bottom-right
+    /// corner (decision V-13), in the current layer's x unit.
+    pub fn set_scale_bar(&mut self, on: bool) {
+        self.scale_bar = on;
+        self.moved();
+    }
+
+    /// The scale bar's stamp for main view `v` of a target `tw` x `th`: (RGBA8, width,
+    /// height, x, y), or None (off, no layer, or no room).
+    fn scale_bar_stamp(&self, v: &View, tw: u32, th: u32) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
+        if !self.scale_bar {
+            return None;
+        }
+        let l = self.layers.get(self.current)?;
+        let units = &l.source.units;
+        let unit = units.last().and_then(|u| u.as_deref());
+        let [rx, ry, rw, rh] = v.place.or(v.rect).unwrap_or([0, 0, tw, th]);
+        // world units per target pixel (a view drawn smaller is scaled into its place)
+        let per_px = v.camera.scale * v.w as f64 / rw.max(1) as f64;
+        let s = if rh >= 1400 { 3 } else { 2 };
+        let (len, text) = scalebar::pick(per_px, unit, scalebar::TARGET_PX * s as f64 / 2.0)?;
+        let (rgba, w, h) = scalebar::raster(&text, len.round().max(1.0) as u32, s);
+        let margin = 6 * s;
+        if w + margin > rw || h + margin > rh {
+            return None;
+        }
+        Some((rgba, w, h, rx + rw - w - margin, ry + rh - h - margin))
+    }
+
     /// Whether the main view shows the projection (maximum intensity along the view).
     pub fn mip(&self) -> bool {
         self.mip
@@ -3264,6 +3396,12 @@ impl Viewer {
         if let Some(f) = target {
             if views.len() > 1 {
                 self.gpu.fill_gaps(&f);
+            }
+            let (tw, th) = self.gpu.size();
+            if let Some((rgba, w, h, x, y)) =
+                views.first().and_then(|v| self.scale_bar_stamp(v, tw, th))
+            {
+                self.gpu.stamp(&f, &rgba, w, h, x, y);
             }
             self.gpu.end(f, out)?;
         }
@@ -3576,7 +3714,12 @@ impl Viewer {
                 let px = pixel?;
                 p.field_at(px[0], px[1]).map(|(wi, field)| {
                     let w = &p.info.wells[wi];
-                    (w.name.clone(), format!("{}/{field}", w.path))
+                    if o.source.location.is_none() {
+                        // a plate in a microscope's file: its fields by number
+                        (w.name.clone(), format!("field {field}"))
+                    } else {
+                        (w.name.clone(), format!("{}/{field}", w.path))
+                    }
                 })
             });
             let member = o.source.members.as_ref().and_then(|m| {
@@ -3670,10 +3813,22 @@ impl Opened {
         part: Option<usize>,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
+        Self::open_with(path, field, part, Choices::default(), progress)
+    }
+
+    /// As [`Opened::open_part`], as `choices` says (see [`Choices`]): a plate's wells
+    /// packed, the zoomed-out levels made online.
+    pub fn open_with(
+        path: &Path,
+        field: usize,
+        part: Option<usize>,
+        choices: Choices,
+        progress: &Progress,
+    ) -> Result<Self, ViewerError> {
         let mut sources = if source::is_original(path) {
-            Source::open_file(path, part, progress)?
+            Source::open_file(path, part, field, choices, progress)?
         } else {
-            vec![Source::open_counted(path, field, progress)?]
+            vec![Source::open_with(path, field, choices, progress)?]
         };
         let first = sources.remove(0);
         let mut opened = Self::of(path, first);

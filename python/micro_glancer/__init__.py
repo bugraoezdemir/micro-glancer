@@ -10,12 +10,20 @@ Incubation: tasks V7 and V9, not released.
 import json as _json
 
 from ._core import (ALIGNED, COLOUR_MAPS, OpenJob, PanicException, Viewer, ViewerError,
-                    __version__, tree_json as _tree_json, warm_up)
+                    __version__, one_dataset as _one_dataset, tree_json as _tree_json,
+                    warm_up)
 
 #: what a Qt host catches around the viewer: errors, and a Rust panic (which Python sees
 #: as a BaseException; PyQt6 ends the process when a slot lets one through)
 ERRORS = (Exception, PanicException)
 
+
+
+def one_dataset(paths) -> str:
+    """The one dataset ``paths`` make up: the path itself when there is one; for several,
+    the one whose file reads all the others (an OME companion's TIFFs, a Leica XLEF's
+    XLIFs). Several datasets raise ViewerError naming them: open one at a time."""
+    return str(_one_dataset([str(p) for p in paths]))
 
 
 def tree(path) -> dict:
@@ -29,4 +37,4 @@ def tree(path) -> dict:
 
 
 __all__ = ["ALIGNED", "COLOUR_MAPS", "ERRORS", "OpenJob", "Viewer", "ViewerError", "__version__",
-           "tree", "warm_up"]
+           "one_dataset", "tree", "warm_up"]

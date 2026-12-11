@@ -80,6 +80,24 @@ fn stats(s: core::FrameStats) -> Stats {
     (s.visible, s.loaded, s.pending, s.level, s.missing)
 }
 
+/// A file read through microgate: {"format", "attachments" (their names), "related" (the
+/// datasets derived from it beside it, paths)}; None for OME-Zarr.
+fn file_facts<'py>(py: Python<'py>, f: &Option<core::FileFacts>) -> PyResult<Bound<'py, PyAny>> {
+    let Some(f) = f else {
+        return Ok(py.None().into_bound(py));
+    };
+    let d = PyDict::new(py);
+    d.set_item("format", &f.format)?;
+    d.set_item("attachments", f.attachments.clone())?;
+    let related: Vec<String> = f
+        .related
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    d.set_item("related", related)?;
+    Ok(d.into_any())
+}
+
 fn rows(t: &core::Affine2) -> Vec<Vec<f64>> {
     t.m.iter().map(|r| r.to_vec()).collect()
 }
@@ -319,9 +337,11 @@ impl Viewer {
     }
 
     /// A plate layer's layout (the current layer by default), or None for an image:
-    /// {"name", "rows", "columns", "grid": (rows, columns), "field" (None: every field at
-    /// its position), "fields" (the most any well has), "wells": [{"name", "path", "row",
-    /// "column", "fields", "gridded" (its fields carry no positions and lie on a grid)}],
+    /// {"name", "rows", "columns", "grid": (rows, columns) of the plate, "shown": (rows,
+    /// columns) of the grid drawn, "packed" (rows and columns without a well holding
+    /// images left out), "field" (None: every field at its position), "fields" (the most
+    /// any well has), "wells": [{"name", "path", "row", "column", "cell": (row, column)
+    /// drawn, "fields", "gridded" (its fields carry no positions and lie on a grid)}],
     /// "skipped" (fields left out, with why)}.
     #[pyo3(signature = (layer = None))]
     fn plate<'py>(
@@ -338,6 +358,11 @@ impl Viewer {
         d.set_item("rows", p.info.rows.clone())?;
         d.set_item("columns", p.info.columns.clone())?;
         d.set_item("grid", p.info.grid())?;
+        let shown = p.cells.iter().fold((0, 0), |(r, c), cell| {
+            (r.max(cell[0] + 1), c.max(cell[1] + 1))
+        });
+        d.set_item("shown", if p.packed { shown } else { p.info.grid() })?;
+        d.set_item("packed", p.packed)?;
         d.set_item("field", field_out(p.field))?;
         d.set_item("fields", p.info.field_count())?;
         let wells = PyList::empty(py);
@@ -347,6 +372,8 @@ impl Viewer {
             e.set_item("path", &w.path)?;
             e.set_item("row", w.row)?;
             e.set_item("column", w.column)?;
+            let cell = p.cells.get(wi).copied().unwrap_or([w.row, w.column]);
+            e.set_item("cell", (cell[0], cell[1]))?;
             e.set_item("fields", w.fields.clone())?;
             e.set_item("gridded", p.fields.get(wi).is_some_and(|f| f.gridded))?;
             wells.append(e)?;
@@ -375,6 +402,30 @@ impl Viewer {
             .map_err(err)
     }
 
+    /// Show a plate layer (the current one by default) with its wells packed: the rows
+    /// and columns without a well holding images left out, so the wells sit side by
+    /// side; False: the plate's own grid. The layer opens again (its channels, plane,
+    /// visibility and opacity stay).
+    #[pyo3(signature = (packed, layer = None))]
+    fn set_packed(&mut self, packed: bool, layer: Option<usize>) -> PyResult<()> {
+        let i = self.layer_index(layer)?;
+        self.inner.set_packed(i, packed).map_err(err)
+    }
+
+    /// How a layer's (the current one by default) zoomed-out levels are made online where
+    /// its stored levels stop above the overview size: "stride" (every f-th pixel, read
+    /// by stepped reads; fast), "mean" (each f x f block averaged; smoother, reads every
+    /// pixel), "off" (none: zoomed out reads the coarsest stored level), or None (the
+    /// default: stride where levels are needed). A label image is never averaged. The
+    /// layer opens again (its channels, plane, visibility and opacity stay); ``image
+    /// ["overview"]`` says what was made.
+    #[pyo3(signature = (how, layer = None))]
+    fn set_downsample(&mut self, how: Option<&str>, layer: Option<usize>) -> PyResult<()> {
+        let i = self.layer_index(layer)?;
+        let how = how.map(core::Downsample::named).transpose().map_err(err)?;
+        self.inner.set_downsample(i, how).map_err(err)
+    }
+
     /// A well or collection layer's images (the current layer by default), each at its
     /// position, or None for any other layer: {"names", "paths", "rects" (level-0 pixels
     /// [y0, x0, y1, x1) of each), "gridded" (they carry no positions and lie on a grid),
@@ -399,6 +450,14 @@ impl Viewer {
         d.set_item("gridded", m.gridded)?;
         d.set_item("skipped", m.skipped.clone())?;
         Ok(Some(d))
+    }
+
+    /// Show member `index` (see `members`) of a well or collection layer (the current one
+    /// by default) whole, centred.
+    #[pyo3(signature = (index, layer = None))]
+    fn show_member(&mut self, index: usize, layer: Option<usize>) -> PyResult<()> {
+        let i = self.layer_index(layer)?;
+        self.inner.show_member(i, index).map_err(err)
     }
 
     /// Read layer `index`'s image again (after its metadata changed): placement and
@@ -464,7 +523,7 @@ impl Viewer {
     }
 
     /// The layers, bottom first: path, part and part_name (a file's group of images, None
-    /// for OME-Zarr), visible, opacity, transform (2 x 3), position, channels, level and
+    /// for OME-Zarr), file (see `image`), visible, opacity, transform (2 x 3), position, channels, level and
     /// error of each.
     #[getter]
     fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -476,6 +535,7 @@ impl Viewer {
             // a file read through microgate: the group of its images (None: OME-Zarr)
             d.set_item("part", l.source().part)?;
             d.set_item("part_name", l.source().part_name.clone())?;
+            d.set_item("file", file_facts(py, &l.source().file)?)?;
             d.set_item("version", &l.source().version)?;
             d.set_item("axes", &l.source().axes)?;
             d.set_item("visible", l.visible)?;
@@ -556,15 +616,30 @@ impl Viewer {
         d.set_item("channel_axis", s.channel_axis.map(|a| s.axes[a].clone()))?;
         let plane_axes: Vec<&String> = s.plane_axes.iter().map(|&a| &s.axes[a]).collect();
         d.set_item("plane_axes", plane_axes)?;
+        d.set_item("units", &s.units)?;
+        d.set_item("volume", s.z_axis.is_some())?;
+        d.set_item("part_name", &s.part_name)?;
+        d.set_item("label", s.label)?;
         let levels = PyList::empty(py);
         for lv in &s.levels {
             let l = PyDict::new(py);
             l.set_item("path", &lv.path)?;
             l.set_item("shape", &lv.shape)?;
             l.set_item("pixel", lv.pixel)?;
+            l.set_item("scale", lv.scales())?;
             levels.append(l)?;
         }
         d.set_item("levels", levels)?;
+        // the levels made online after the stored ones (see `set_downsample`)
+        let o = &s.overview;
+        let ov = PyDict::new(py);
+        ov.set_item("how", o.how.name())?;
+        ov.set_item("chosen", o.chosen.map(|c| c.name()))?;
+        ov.set_item("needed", o.needed)?;
+        ov.set_item("made", o.made)?;
+        ov.set_item("stored", s.levels.len() - o.made)?;
+        d.set_item("overview", ov)?;
+        d.set_item("file", file_facts(py, &s.file)?)?;
         Ok(Some(d))
     }
 
@@ -593,6 +668,18 @@ impl Viewer {
     #[setter]
     fn set_linked(&mut self, linked: bool) {
         self.inner.set_linked(linked);
+    }
+
+    /// Whether a scale bar of a round length, with its label in the current layer's
+    /// unit, is drawn in the main view's bottom-right corner.
+    #[getter]
+    fn scale_bar(&self) -> bool {
+        self.inner.scale_bar()
+    }
+
+    #[setter]
+    fn set_scale_bar(&mut self, on: bool) {
+        self.inner.set_scale_bar(on);
     }
 
     /// Whether the main view shows the projection (maximum intensity along the view
@@ -1297,6 +1384,13 @@ impl Viewer {
 }
 
 /// The navigation tree of the store at `path` as JSON (`micro_glancer.tree` parses it).
+/// The one dataset `paths` make up (see the core's `one_dataset`): its path, or an
+/// error naming the datasets when they are several.
+#[pyfunction]
+fn one_dataset(paths: Vec<PathBuf>) -> PyResult<PathBuf> {
+    core::one_dataset(&paths).map_err(err)
+}
+
 #[pyfunction]
 fn tree_json(path: PathBuf) -> PyResult<String> {
     core::tree(&path).map(|v| v.to_string()).map_err(err)
@@ -1315,6 +1409,7 @@ fn field_out(field: usize) -> Option<usize> {
 pub struct OpenJob {
     path: PathBuf,
     field: usize,
+    choices: core::Choices,
     progress: Arc<core::Progress>,
     result: Arc<Mutex<Option<Result<core::Opened, String>>>>,
     started: AtomicBool,
@@ -1339,24 +1434,37 @@ impl OpenJob {
 
     /// The reading (on whichever thread calls it).
     fn read(&self) -> Result<core::Opened, String> {
-        core::Opened::open(&self.path, self.field, &self.progress).map_err(|e| e.to_string())
+        core::Opened::open_with(&self.path, self.field, None, self.choices, &self.progress)
+            .map_err(|e| e.to_string())
     }
 }
 
 #[pymethods]
 impl OpenJob {
     /// The image at `path` (a folder, or .zip / .ozx); a plate shows field `field` of
-    /// every well (None: every field at its position).
+    /// every well (None: every field at its position); `packed`: its rows and columns
+    /// without a well that holds images left out; `downsample`: how its zoomed-out levels
+    /// are made online (see ``Viewer.set_downsample``; None: the default).
     #[new]
-    #[pyo3(signature = (path, field = None))]
-    fn new(path: PathBuf, field: Option<usize>) -> Self {
-        Self {
+    #[pyo3(signature = (path, field = None, packed = false, downsample = None))]
+    fn new(
+        path: PathBuf,
+        field: Option<usize>,
+        packed: bool,
+        downsample: Option<&str>,
+    ) -> PyResult<Self> {
+        let downsample = downsample
+            .map(core::Downsample::named)
+            .transpose()
+            .map_err(err)?;
+        Ok(Self {
             path,
             field: field.unwrap_or(core::ALL_FIELDS),
+            choices: core::Choices { packed, downsample },
             progress: Arc::new(core::Progress::default()),
             result: Arc::new(Mutex::new(None)),
             started: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Read here (without Python's lock): raises ViewerError when the image cannot be
@@ -1536,6 +1644,7 @@ fn histogram_dict(py: Python<'_>, h: core::Histogram) -> PyResult<Bound<'_, PyDi
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tree_json, m)?)?;
+    m.add_function(wrap_pyfunction!(one_dataset, m)?)?;
     m.add_function(wrap_pyfunction!(warm_up, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("ViewerError", m.py().get_type::<ViewerError>())?;
