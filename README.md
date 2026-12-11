@@ -234,10 +234,14 @@ and `.venv\Scripts\micro-glancer PATH` starts the app. To try it inside eubi wit
 own venv, nothing installed into it, run `.\eubi-dev.ps1 [PATH]`: it puts this folder's
 `python` directory on `PYTHONPATH` and starts `eubi-gui`.
 
-The core reads images through ome_zarr_pyramid's crate (`ome-zarr-pyramid`, a git
-dependency pinned to a commit). To build against a local ozp checkout instead, add a
+The core reads images through microgate (a git dependency pinned to a commit), which
+pins ome_zarr_pyramid's crate, dyna-zarr's crates and micro-reader's reader crate as one
+set and re-exports them. To build against a local microgate checkout instead, add a
 `[patch]` section to `.cargo/config.toml` (the form is in
-`crates/micro-glancer-core/Cargo.toml`).
+`crates/micro-glancer-core/Cargo.toml`). micro-reader's codecs build libjpeg-turbo with
+CMake: on Windows, Visual Studio's own CMake
+(`Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin`) must be on `PATH`;
+without NASM, local builds decode JPEG without SIMD (the wheels have it).
 
 The wheels contain the Rust crates and C libraries listed, with their licences, in
 `THIRD_PARTY_LICENSES.txt`. After a change to `Cargo.lock`, run
@@ -255,9 +259,10 @@ opening, after a jump and after a step in z or t, and the frames per second of c
 and zoom. For volumes also: the time until sharp after turning the plane through the
 volume, and the frames per second on the turned plane, cached and while turning on.
 
-The tests write their images with ome-zarr-pyramid, which `.venv` does not hold: run
-them from an environment that has it, with this folder's `python` directory (where the
-development build puts the compiled module) on `PYTHONPATH`.
+The tests write their images with ome-zarr-pyramid (the `dev` extra:
+`pip install ome_zarr_pyramid` into `.venv`), or run them from another environment that
+has it, with this folder's `python` directory (where the development build puts the
+compiled module) on `PYTHONPATH`.
 
 `scratch/inspect_mv.py` is eubi's Inspect page with micro-glancer in its Viewer tab (and
 micro-glancer's histogram panel under eubi's channel panel), to try the viewer inside

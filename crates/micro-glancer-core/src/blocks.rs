@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dyna_zarr_arrays::SourceRef;
+use microgate::arrays::SourceRef;
 
 use crate::source::read_region;
 

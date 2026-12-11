@@ -26,8 +26,9 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
-use dyna_zarr_arrays::{read, Cast, DType, Mean, Source as _, SourceRef};
-use ome_zarr_pyramid::{Image, Location};
+use microgate::arrays::{read, Cast, DType, Mean, Source as _, SourceRef};
+use microgate::ozp::{Image, Location};
+use microgate::transforms::Matrix;
 use serde_json::Value;
 
 use crate::geom::Affine3;
@@ -284,6 +285,68 @@ impl Level {
     pub fn item(&self) -> u64 {
         self.array.dtype().size() as u64
     }
+
+    /// A level of `shape` read from `array`, placed in world space by `m` (the level's
+    /// matrix over its axes, homogeneous: index to world): the plane's y and x are the
+    /// last two axes, `z_axis` the volume's z.
+    fn placed(
+        path: String,
+        shape: Vec<u64>,
+        array: SourceRef,
+        m: &Matrix,
+        z_axis: Option<usize>,
+        unit: Option<Vec<u64>>,
+    ) -> Result<Self, ViewerError> {
+        let n = shape.len();
+        let (y, x) = (n - 2, n - 1);
+        if m.ndim() != n {
+            return Err(err(format!(
+                "level {path:?}: a matrix over {} axes for {n} axes",
+                m.ndim()
+            )));
+        }
+        let to_world = Affine2 {
+            m: [
+                [m.get(x, x), m.get(x, y), m.get(x, n)],
+                [m.get(y, x), m.get(y, y), m.get(y, n)],
+            ],
+        };
+        let to_index = to_world.inverse().ok_or_else(|| {
+            err(format!(
+                "level {path:?}: its y-x placement cannot be inverted"
+            ))
+        })?;
+        let to_world3 = match z_axis {
+            None => Affine3::from_2d(&to_world),
+            Some(z) => Affine3 {
+                m: [
+                    [m.get(x, x), m.get(x, y), m.get(x, z), m.get(x, n)],
+                    [m.get(y, x), m.get(y, y), m.get(y, z), m.get(y, n)],
+                    [m.get(z, x), m.get(z, y), m.get(z, z), m.get(z, n)],
+                ],
+            },
+        };
+        let to_index3 = to_world3.inverse().ok_or_else(|| {
+            err(format!(
+                "level {path:?}: its z-y-x placement cannot be inverted"
+            ))
+        })?;
+        Ok(Level {
+            path,
+            width: shape[x],
+            height: shape[y],
+            depth: z_axis.map_or(1, |z| shape[z]),
+            to_world3,
+            to_index3,
+            shape,
+            array,
+            pixel: to_world.det().abs().sqrt(),
+            to_world,
+            to_index,
+            lead: (0..n).map(|a| (m.get(a, a), m.get(a, n))).collect(),
+            unit,
+        })
+    }
 }
 
 /// The decode unit of the Zarr array at `location` with `n` axes (see [`Level::unit`]):
@@ -349,12 +412,18 @@ pub struct Source {
     pub label: bool,
     /// Its ids are signed (shown as such when picked).
     pub signed: bool,
-    /// Where the image is (for its label images).
-    location: Location,
+    /// Where the image is (for its label images); None for a file opened through
+    /// microgate (the microscopes' own formats have no label images).
+    location: Option<Location>,
     /// A plate: its layout (the image is its wells on a grid).
     pub plate: Option<PlateLayout>,
     /// A well or a collection: its members, each at its position (see `mosaic.rs`).
     pub members: Option<Placed>,
+    /// A file read through microgate: which group of its images this is (decision
+    /// V-7b: images that fit together share a layer), and the group's name (its first
+    /// image's); None for OME-Zarr.
+    pub part: Option<usize>,
+    pub part_name: Option<String>,
 }
 
 /// [`Source::open_field`]'s field for every field of each well.
@@ -406,6 +475,117 @@ fn group_members(loc: &Location) -> Option<Vec<(String, String)>> {
 
 /// The location of `path`: a folder, or a place inside a zip file (`.zip`, `.ozx`) on
 /// the path (`plate.ozx/labels/cells`: the zip and "labels/cells").
+/// Image `i` of `file` as a member (see `mosaic.rs`): its levels as microgate's sources,
+/// each level's matrix from the file's pixel sizes and position (see
+/// [`Source::open_file`]), its channels' names and colours in omero's form.
+fn file_member(file: &Arc<microgate::File>, i: usize) -> Result<Member, String> {
+    let info = &file.images()[i];
+    if let Some(why) = &info.unreadable {
+        return Err(format!(
+            "{}: cannot be read yet ({}): {why}",
+            info.name,
+            file.format()
+        ));
+    }
+    let md = file
+        .metadata(i)
+        .map_err(|e| format!("{}: {e}", info.name))?;
+    let axes: Vec<String> = info.axes.chars().map(|a| a.to_string()).collect();
+    let n = axes.len();
+    if n < 2 {
+        return Err(format!("{}: a plane needs at least two axes", info.name));
+    }
+    let channel_axis = info.axes.find('c');
+    // z is the volume's axis when it sits right before y, as in an OME-Zarr image
+    let z_axis = info.axes.find('z').filter(|&z| z + 3 == n);
+    let value = |list: &[(char, microgate::reader::Quantity)], a: char| {
+        list.iter().find(|(k, _)| *k == a).map(|(_, q)| q.value)
+    };
+    let scale0: Vec<f64> = info
+        .axes
+        .chars()
+        .map(|a| {
+            value(&md.pixel_sizes, a)
+                .filter(|v| *v > 0.0)
+                .unwrap_or(1.0)
+        })
+        .collect();
+    let position: Vec<f64> = info
+        .axes
+        .chars()
+        .map(|a| value(&md.position, a).unwrap_or(0.0))
+        .collect();
+    let shape0 = &info.levels[0].shape;
+    let mut arrays = Vec::new();
+    let mut matrices = Vec::new();
+    for (l, lv) in info.levels.iter().enumerate() {
+        let source = microgate::ImageSource::new(file.clone(), i, l)
+            .map_err(|e| format!("{}: {e}", info.name))?;
+        arrays.push(Arc::new(source) as SourceRef);
+        let rows: Vec<Vec<f64>> = (0..n)
+            .map(|a| {
+                let ratio = shape0[a] as f64 / lv.shape[a].max(1) as f64;
+                let s = scale0[a] * ratio;
+                let mut row = vec![0.0; n + 1];
+                row[a] = s;
+                row[n] = position[a] + (s - scale0[a]) / 2.0;
+                row
+            })
+            .collect();
+        matrices.push(Matrix::from_rows(&rows).map_err(|e| e.to_string())?);
+    }
+    if arrays.is_empty() {
+        return Err(format!("{}: no levels", info.name));
+    }
+    let listed: Vec<Value> = md
+        .channels
+        .iter()
+        .map(|c| {
+            let mut o = serde_json::Map::new();
+            if let Some(name) = &c.name {
+                o.insert("label".into(), Value::String(name.clone()));
+            }
+            if let Some(color) = &c.color {
+                o.insert("color".into(), Value::String(color.clone()));
+            }
+            Value::Object(o)
+        })
+        .collect();
+    Ok(Member {
+        name: info.name.clone(),
+        rel: i.to_string(),
+        axes,
+        roles: (channel_axis, z_axis),
+        paths: (0..info.levels.len()).map(|l| l.to_string()).collect(),
+        omero: Some(serde_json::json!({ "channels": listed })),
+        version: format!("{} (micro-reader)", file.format()),
+        arrays,
+        matrices,
+    })
+}
+
+/// Whether `path` opens through microgate as one of the microscopes' own formats: not an
+/// OME-Zarr store (a folder) or an OME-Zarr zip (`.zip`, `.ozx`), which open as before.
+pub(crate) fn is_original(path: &Path) -> bool {
+    let zipped = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("ozx"));
+    !zipped && path.exists() && !microgate::is_ome_zarr(path)
+}
+
+/// The process's gate to the microscopes' own formats (decision V-10 = a): a quarter of
+/// the machine's memory for reading (micro-reader's decoding and its cache), on every
+/// thread the process may use. The viewer's own tile cache is apart from it.
+fn gate() -> &'static microgate::Gate {
+    static GATE: std::sync::OnceLock<microgate::Gate> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        let memory = microgate::reader::memory::physical_memory().unwrap_or(8 << 30);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        microgate::Gate::with_budget(memory / 4, threads)
+    })
+}
+
 pub(crate) fn locate(path: &Path) -> Location {
     for a in path.ancestors() {
         let zipped = a
@@ -502,7 +682,7 @@ fn channels_from(omero: Option<&Value>, n: usize) -> Vec<ChannelInfo> {
 }
 
 /// The channel axis and the z axis (see the module's notes) of axes `ms`.
-fn axis_roles(ms: &ome_zarr_pyramid::Multiscale) -> (Option<usize>, Option<usize>) {
+pub(crate) fn axis_roles(ms: &microgate::ozp::Multiscale) -> (Option<usize>, Option<usize>) {
     let n = ms.axes.len();
     let y = n - 2;
     let channel_axis = ms.axes[..y]
@@ -562,6 +742,10 @@ impl Source {
         field: usize,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
+        if is_original(path) {
+            // the file's first group (Opened opens every group as a layer)
+            return Ok(Self::open_file(path, Some(0), progress)?.remove(0));
+        }
         let location = locate(path);
         if let Some(info) = PlateInfo::read(&location) {
             return Self::open_plate(location, info, field, progress);
@@ -589,7 +773,7 @@ impl Source {
             return Err(err("a plane needs at least two axes"));
         }
         let axes: Vec<String> = ms.axes.iter().map(|a| a.name.clone()).collect();
-        let (y, x) = (n - 2, n - 1);
+        let y = n - 2;
         let (channel_axis, z_axis) = axis_roles(ms);
         // its place among its neighbours (NGFF 0.6: its owner's scene; a label image: its
         // image's), applied after every level's matrix
@@ -643,56 +827,15 @@ impl Source {
                 }
                 None => &lv.matrix,
             };
-            if m.ndim() != n {
-                return Err(err(format!(
-                    "level {:?}: a matrix over {} axes for {n} axes",
-                    lv.path,
-                    m.ndim()
-                )));
-            }
-            let to_world = Affine2 {
-                m: [
-                    [m.get(x, x), m.get(x, y), m.get(x, n)],
-                    [m.get(y, x), m.get(y, y), m.get(y, n)],
-                ],
-            };
-            let to_index = to_world.inverse().ok_or_else(|| {
-                err(format!(
-                    "level {:?}: its y-x placement cannot be inverted",
-                    lv.path
-                ))
-            })?;
-            let to_world3 = match z_axis {
-                None => Affine3::from_2d(&to_world),
-                Some(z) => Affine3 {
-                    m: [
-                        [m.get(x, x), m.get(x, y), m.get(x, z), m.get(x, n)],
-                        [m.get(y, x), m.get(y, y), m.get(y, z), m.get(y, n)],
-                        [m.get(z, x), m.get(z, y), m.get(z, z), m.get(z, n)],
-                    ],
-                },
-            };
-            let to_index3 = to_world3.inverse().ok_or_else(|| {
-                err(format!(
-                    "level {:?}: its z-y-x placement cannot be inverted",
-                    lv.path
-                ))
-            })?;
-            levels.push(Level {
-                path: lv.path.clone(),
-                width: shape[x],
-                height: shape[y],
-                depth: z_axis.map_or(1, |z| shape[z]),
-                to_world3,
-                to_index3,
+            let unit = decode_unit(&location.child(&lv.path), n);
+            levels.push(Level::placed(
+                lv.path.clone(),
                 shape,
                 array,
-                pixel: to_world.det().abs().sqrt(),
-                to_world,
-                to_index,
-                lead: (0..n).map(|a| (m.get(a, a), m.get(a, n))).collect(),
-                unit: decode_unit(&location.child(&lv.path), n),
-            });
+                m,
+                z_axis,
+                unit,
+            )?);
         }
         let texel = texel.ok_or_else(|| err("the image has no levels"))?;
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
@@ -717,9 +860,11 @@ impl Source {
             .and_then(|e| e.matrix(n).ok())
             .map(|m| m.rows());
         Ok(Self {
+            part: None,
+            part_name: None,
             label,
             signed,
-            location,
+            location: Some(location),
             aligned,
             z_axis,
             axes,
@@ -734,6 +879,85 @@ impl Source {
             plate: None,
             members: None,
         })
+    }
+
+    /// A file in one of the microscopes' own formats (CZI, ND2, LIF, OME-TIFF, the slide
+    /// scanners, ...), read through microgate (Workplan V12), opened whole (decision V-7):
+    /// its images (a slide's label or macro picture aside, V-9) in groups that fit
+    /// together (same axes, channels and pixel size, decision V-7b), each group one
+    /// image with its members at their positions, in the file's order; `part` picks one
+    /// group (a saved view's layer). A tiled scene opens stitched (V-8). The axes are
+    /// micro-reader's t, c, z, y, x, with RGB samples as channels, as eubi-bridge
+    /// converts them. Images micro-reader cannot read yet are named as left out.
+    ///
+    /// Placed as its converted OME-Zarr is: level 0's scale is the file's pixel sizes
+    /// (1 where it gives none, in the units it gives) and its translation the image's
+    /// position; a coarser level's scale is level 0's times the ratio of the shapes, and
+    /// its translation moves by half a level pixel less half a level-0 pixel (the window
+    /// centre ome-zarr-pyramid writes for the levels it builds).
+    pub fn open_file(
+        path: &Path,
+        part: Option<usize>,
+        progress: &Progress,
+    ) -> Result<Vec<Self>, ViewerError> {
+        let options = microgate::OpenOptions {
+            mosaic: true,
+            ..Default::default()
+        };
+        let file = Arc::new(gate().open_with(path, options).map_err(err)?);
+        let picked: Vec<usize> = (0..file.images().len())
+            .filter(|&i| !file.images()[i].attachment)
+            .collect();
+        progress.start(picked.len());
+        let opened: Vec<Result<Member, String>> = picked
+            .iter()
+            .map(|&i| {
+                let m = file_member(&file, i);
+                progress.tick();
+                m
+            })
+            .collect();
+        let mut skipped = Vec::new();
+        let mut members = Vec::new();
+        for o in opened {
+            match o {
+                Ok(m) => members.push(m),
+                Err(e) => skipped.push(e),
+            }
+        }
+        if members.is_empty() {
+            return Err(err(format!(
+                "{}: no image could be read{}",
+                path.display(),
+                if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", skipped.join("; "))
+                }
+            )));
+        }
+        let groups = crate::mosaic::groups(members);
+        if let Some(k) = part {
+            if k >= groups.len() {
+                return Err(err(format!(
+                    "{}: no group {k} of images ({} groups)",
+                    path.display(),
+                    groups.len()
+                )));
+            }
+        }
+        let mut out = Vec::new();
+        for (k, group) in groups.into_iter().enumerate() {
+            if part.is_some_and(|p| p != k) {
+                continue;
+            }
+            let name = group[0].name.clone();
+            let mut source = Self::from_members(group, skipped.clone(), None)?;
+            source.part = Some(k);
+            source.part_name = Some(name);
+            out.push(source);
+        }
+        Ok(out)
     }
 
     /// Each of `arrays` cast to `texel`'s type where it differs.
@@ -757,7 +981,7 @@ impl Source {
         array: SourceRef,
         v: (f64, f64),
         t: (f64, f64),
-        refm: &dyna_zarr_transforms::Matrix,
+        refm: &microgate::transforms::Matrix,
         n: usize,
         z_axis: Option<usize>,
     ) -> Result<Level, ViewerError> {
@@ -835,20 +1059,30 @@ impl Source {
         let (kept, more) = compatible(ok);
         skipped.extend(more);
         let kept: Vec<Member> = kept.into_iter().map(|(_, m)| m).collect();
+        Self::from_members(kept, skipped, Some(location))
+    }
+
+    /// Members that fit together (see `mosaic.rs`) as one image, each at its position on
+    /// one pixel grid, with coarser levels by dyna's Mean while the coarsest stored one is
+    /// larger than 2048 pixels; `skipped` names the images left out.
+    fn from_members(
+        kept: Vec<Member>,
+        skipped: Vec<String>,
+        location: Option<Location>,
+    ) -> Result<Self, ViewerError> {
         let Some(first) = kept.first() else {
             return Err(err(format!(
                 "no image of the group could be read: {}",
                 skipped.join("; ")
             )));
         };
-        let ms = first.image.multiscales[0].clone();
-        let n = ms.axes.len();
+        let n = first.axes.len();
         if n < 2 {
             return Err(err("a plane needs at least two axes"));
         }
-        let axes: Vec<String> = ms.axes.iter().map(|a| a.name.clone()).collect();
+        let axes: Vec<String> = first.axes.clone();
         let (y, x) = (n - 2, n - 1);
-        let (channel_axis, z_axis) = axis_roles(&ms);
+        let (channel_axis, z_axis) = first.roles;
         let dtype = first.arrays[0].dtype();
         let (texel, _) = Texel::of(dtype)?;
         let nl = kept.iter().map(|m| m.arrays.len()).min().unwrap_or(0);
@@ -876,7 +1110,7 @@ impl Source {
             let array = mosaic_array(MosaicArray::new(pieces, lead, lay.size, texel.dtype()));
             last = Some((array.clone(), lay.pixel, lay.origin));
             levels.push(Self::axis_level(
-                ms.levels[l].path.clone(),
+                first.paths[l].clone(),
                 array,
                 lay.pixel,
                 lay.origin,
@@ -897,7 +1131,7 @@ impl Source {
                 current = extent(&m);
                 let k = f as f64;
                 levels.push(Self::axis_level(
-                    format!("{} / {f}", ms.levels[nl - 1].path),
+                    format!("{} / {f}", first.paths[nl - 1]),
                     m,
                     (v.0 * k, v.1 * k),
                     (t.0 + (k - 1.0) / 2.0 * v.0, t.1 + (k - 1.0) / 2.0 * v.1),
@@ -910,11 +1144,13 @@ impl Source {
         }
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
-        let omero = first.image.omero.as_ref();
+        let omero = first.omero.as_ref();
         let channels = channels_from(omero, nc);
         let default_position = default_position_of(omero, &axes, &plane_axes, &levels[0].shape);
-        let version = first.image.version.clone();
+        let version = first.version.clone();
         Ok(Self {
+            part: None,
+            part_name: None,
             label: false,
             signed: false,
             aligned: None,
@@ -1004,24 +1240,24 @@ impl Source {
                 skipped.join("; ")
             )));
         };
-        let ms = first.image.multiscales[0].clone();
-        let omero_ref = first.image.omero.clone();
-        let version = first.image.version.clone();
+        let omero_ref = first.omero.clone();
+        let version = first.version.clone();
+        let paths = first.paths.clone();
         let dtype = first.arrays[0].dtype();
-        let n = ms.axes.len();
+        let n = first.axes.len();
         if n < 2 {
             return Err(err("a plane needs at least two axes"));
         }
-        let axes: Vec<String> = ms.axes.iter().map(|a| a.name.clone()).collect();
+        let axes: Vec<String> = first.axes.clone();
         let (y, x) = (n - 2, n - 1);
-        let (channel_axis, z_axis) = axis_roles(&ms);
+        let (channel_axis, z_axis) = first.roles;
         let (texel, _) = Texel::of(dtype)?;
         let nl = kept
             .iter()
             .map(|(_, m)| m.arrays.len())
             .min()
             .unwrap_or(0)
-            .min(ms.levels.len());
+            .min(first.paths.len());
         if nl == 0 {
             return Err(err("the plate's fields have no levels in common"));
         }
@@ -1115,7 +1351,7 @@ impl Source {
                 sy0 * pitch0[0] as f64 / py as f64,
             );
             levels.push(Self::axis_level(
-                ms.levels[l].path.clone(),
+                paths[l].clone(),
                 array,
                 v,
                 reference_lay(l).origin,
@@ -1148,7 +1384,7 @@ impl Source {
             current = extent(&m);
             let k = f as f64;
             levels.push(Self::axis_level(
-                format!("{} / {f}", ms.levels[nl - 1].path),
+                format!("{} / {f}", paths[nl - 1]),
                 m,
                 (v.0 * k, v.1 * k),
                 (t.0 + (k - 1.0) / 2.0 * v.0, t.1 + (k - 1.0) / 2.0 * v.1),
@@ -1164,9 +1400,11 @@ impl Source {
         let channels = channels_from(omero, nc);
         let default_position = default_position_of(omero, &axes, &plane_axes, &levels[0].shape);
         Ok(Self {
+            part: None,
+            part_name: None,
             label: false,
             signed: false,
-            location,
+            location: Some(location),
             aligned: None,
             z_axis,
             axes,
@@ -1238,7 +1476,10 @@ impl Source {
 
     /// The names of the image's label images (its `labels/` group), if any.
     pub fn label_names(&self) -> Vec<String> {
-        let Ok(attrs) = self.location.child("labels").attributes() else {
+        let Some(location) = &self.location else {
+            return Vec::new();
+        };
+        let Ok(attrs) = location.child("labels").attributes() else {
             return Vec::new();
         };
         let list = attrs
@@ -1348,7 +1589,7 @@ impl Progress {
 /// A region of an array as bytes, on this thread (the tile loader's reads: each worker
 /// reads one tile).
 pub fn read_region(
-    array: &dyn dyna_zarr_arrays::Source,
+    array: &dyn microgate::arrays::Source,
     start: &[u64],
     stop: &[u64],
 ) -> Result<Vec<u8>, ViewerError> {
@@ -1357,7 +1598,7 @@ pub fn read_region(
 
 /// A region of an array as bytes, on up to `threads` threads.
 pub fn read_region_threads(
-    array: &dyn dyna_zarr_arrays::Source,
+    array: &dyn microgate::arrays::Source,
     start: &[u64],
     stop: &[u64],
     threads: usize,

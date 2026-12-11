@@ -15,9 +15,9 @@
 
 use std::sync::Arc;
 
-use dyna_zarr_arrays::pool::{piece_plan, pieces};
-use dyna_zarr_arrays::{region, DType, Out, ReadError, Source, SourceRef};
-use ome_zarr_pyramid::Location;
+use microgate::arrays::pool::{piece_plan, pieces};
+use microgate::arrays::{region, DType, Out, ReadError, Source, SourceRef};
+use microgate::ozp::Location;
 
 use crate::mosaic::Placed;
 use serde_json::{json, Map, Value};

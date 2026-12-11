@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Files in the microscopes' own formats open** (Workplan V12): any path that is not an
+  OME-Zarr folder or zip opens through microgate (CZI, ND2, LIF, OME-TIFF, the slide
+  scanners and the other formats micro-reader reads). A file opens whole (decision V-7):
+  its images in groups that fit together (same axes, channels and pixel size), each group
+  one layer with its images at their positions (V-7b), in the file's order; a VSI's
+  overview and its 40x scan are two layers, the scan on top where it lies. A slide's
+  label and macro pictures are left out (V-9); a tiled scene opens stitched (V-8). The
+  axes are micro-reader's t, c, z, y, x, with RGB samples as channels; channel names and
+  colours come from the file. Images are placed as their converted OME-Zarr is: the
+  file's pixel sizes and positions, coarser levels scaled by their real shapes, and
+  levels by dyna's Mean added while the coarsest stored one is larger than 2048 pixels.
+  Images micro-reader cannot read yet are named as left out. Reading shares one budget of
+  a quarter of the machine's memory (micro-reader's decoding and cache; V-10).
+- Layers list a file's group (`part`, `part_name`; the window shows "file: group"), and
+  a saved view keeps each layer's group, so it reopens that group alone.
+
+### Changed
+- **The core reads through microgate** (Workplan V12, decision V-6 = d): it depends on
+  microgate alone, which pins ome-zarr-pyramid's crate, dyna-zarr's crates and
+  micro-reader's reader crate as one set (one dyna-zarr), instead of pinning
+  ome-zarr-pyramid and dyna-zarr itself. OME-Zarr reads are unchanged; opening the
+  microscopes' own formats follows.
+- The wheels now also contain micro-reader's decoders: libjpeg-turbo (built with CMake,
+  its x86 SIMD with NASM), jxrlib, OpenJPEG and libdeflate, listed with their licences in
+  `THIRD_PARTY_LICENSES.txt`.
+
 ## 0.0.2 (2026-11-26)
 
 ### Changed

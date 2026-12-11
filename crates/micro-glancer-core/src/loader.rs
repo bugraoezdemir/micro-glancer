@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use dyna_zarr_arrays::SourceRef;
+use microgate::arrays::SourceRef;
 
 use crate::blocks::Blocks;
 use crate::tiles::TileKey;
