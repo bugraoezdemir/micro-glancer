@@ -13,18 +13,81 @@
   axes are micro-reader's t, c, z, y, x, with RGB samples as channels; channel names and
   colours come from the file. Images are placed as their converted OME-Zarr is: the
   file's pixel sizes and positions, coarser levels scaled by their real shapes, and
-  levels by dyna's Mean added while the coarsest stored one is larger than 2048 pixels.
+  levels made online while the coarsest stored one is larger than 2048 pixels (see
+  "Downsample online" below).
   Images micro-reader cannot read yet are named as left out. Reading shares one budget of
   a quarter of the machine's memory (micro-reader's decoding and cache; V-10).
 - Layers list a file's group (`part`, `part_name`; the window shows "file: group"), and
   a saved view keeps each layer's group, so it reopens that group alone.
+- **An "Image" panel** below Channels shows the current layer's name, format, data type,
+  shape per axis, pixel size in z, y and x with units, physical size and levels
+  (`micro_glancer.info`). `Viewer.image` gives each axis's unit (`units`) and each
+  level's scale per axis (`levels[i]["scale"]`).
+- **A scale bar** (toolbar "Scale bar", key B, `Viewer.scale_bar`): a bar of a round
+  length with its label ("50 µm") in the image's bottom-right corner, in the current
+  layer's unit (nm, µm, mm or m; the number alone for an image without a unit).
+- `micro_glancer.one_dataset(paths)`: the one dataset several paths make up.
+- **Plates in the microscopes' own files open as plates**: images that micro-reader
+  places in a well (CellVoyager CV7000 and CQ1, Columbus, Opera, an OME-TIFF plate, ...)
+  are laid out as an NGFF plate is, their wells on the plate's grid, each well's fields
+  in its cell, one layer per plate (split by acquisition only when a field of a well
+  was taken in several). The field control and the well under the pointer work as on
+  NGFF plates. Before, every field of every well was stacked on one spot: the CV7000
+  plate showed as 2338 x 2538 pixels, now as its 16 x 24 wells.
+- **Packed wells** (`Viewer.set_packed`, "pack wells" in the Planes panel,
+  `OpenJob(..., packed=True)`): a plate without its rows and columns that hold no well,
+  so sparse wells sit side by side. `Viewer.plate()` gives each well's `cell` and the
+  grid drawn (`shown`); a saved view keeps it.
+- **Downsample online** (Bugra 2026-12-11; "downsample online" with a stride / mean
+  selector in the Image panel, `Viewer.set_downsample("stride" | "mean" | "off" |
+  None)`, `OpenJob(..., downsample=...)`, `Viewer.image["overview"]`): an image whose
+  stored levels stop above the overview size (a single-level image, a plate of fields)
+  gets coarser levels made as it is read. On by default where such levels are needed,
+  with stride (every n-th pixel); mean (the mean of n x n pixels) is smoother and costs
+  more. A label image is only strided. A saved view keeps the choice. A plate's stride
+  levels read each field's kept pixels through micro-reader's stepped reads
+  (microgate's `ImageSource::stepped`).
+- **The Contents panel lists a microscope's own file** (it showed an error before): the
+  file's groups of images (each a layer), a plate's wells with their fields, a group's
+  images, the attachments the file holds, and the datasets derived from it beside it.
+  Activating a group makes its layer current, a well or an image is shown whole, and a
+  related dataset (Yokogawa CQ1's MIP and Sum projections beside its measurement) is
+  added as a layer. `Viewer.layers[i]["file"]` and `Viewer.image["file"]` give the
+  file's format, attachments and related datasets; `Viewer.show_member(k)` shows a
+  group's image k.
+- **A CQ1 measurement folder opens**: of OME companions that share one UUID, micro-reader
+  opens the one that lists a file of its own under it (the measurement) and lists the
+  projections derived from it as related datasets, instead of refusing the folder. The
+  projection files open on their own too (micro-reader's third set check: a member that
+  carries its companion's own UUID belongs).
+- **The window opens images on a background thread**: the status bar shows how many
+  images are read (with a progress bar), and the window stays usable while a large
+  plate opens.
 
 ### Changed
+- **Large plates open fast**: micro-reader no longer searches its file list linearly per
+  plane nor rebuilds every image's facts per read. The Columbus plate of 10,640 fields
+  (12 GB) opens in 1.05 s instead of 40.8 s.
+- **Status messages go after a few seconds**, and opening an image clears what an
+  earlier one left (an error, the values under the pointer).
 - **The core reads through microgate** (Workplan V12, decision V-6 = d): it depends on
   microgate alone, which pins ome-zarr-pyramid's crate, dyna-zarr's crates and
   micro-reader's reader crate as one set (one dyna-zarr), instead of pinning
   ome-zarr-pyramid and dyna-zarr itself. OME-Zarr reads are unchanged; opening the
   microscopes' own formats follows.
+- **One dataset at a time**: several files dropped or named on the command line open
+  only when one of them reads the others (an OME companion's TIFFs, a Leica XLEF's
+  XLIFs); several datasets are refused with a message naming them. "Add layer" still
+  puts a second image on top. (`micro-glancer A B` no longer opens two images.)
+- **An image with one z plane is drawn as 2-D**, not as a volume of one plane: it is
+  always drawn, and the Planes panel shows no slider for an axis of one index. A layer
+  whose planes the shared z lies outside reads "outside 0..n" instead of a negative
+  index.
+- **Opening starts flat**: looking along z, with the projection and linked views off,
+  whatever the image before showed.
+- **Volumes without stored levels turn fast zoomed out**: a file's volume gets levels
+  averaged along z too (until its larger side is at most 256 voxels), so a zoomed-out
+  3-D view no longer draws every voxel at full resolution.
 - The wheels now also contain micro-reader's decoders: libjpeg-turbo (built with CMake,
   its x86 SIMD with NASM), jxrlib, OpenJPEG and libdeflate, listed with their licences in
   `THIRD_PARTY_LICENSES.txt`.

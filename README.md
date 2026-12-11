@@ -49,7 +49,7 @@ picture.
 - See each channel's histogram (of what is in view, or of the whole plane or volume) and
   adjust on it: drag the contrast limits, the surface level and the points of the
   opacity curve.
-- Open several images as layers in one view. They add up, each can be hidden or made
+- Add images as layers in one view ("Add layer"). They add up, each can be hidden or made
   fainter, and each can be moved and turned by hand, for example to line two images up
   before a registration tool refines it.
 - Save a layer's transform into its image, without rewriting any pixel. NGFF 0.4 and
@@ -77,11 +77,21 @@ picture.
   its own when the fields have few), zoomed in only what is in view. The well and the
   field under the pointer are named. A 384-well plate of 28 fields per well (10,640
   fields) opens in 4 s and is sharp 4 s later; one field per well opens in a fraction
-  of a second.
+  of a second. A plate in a microscope's own files (CellVoyager CV7000 and CQ1,
+  Columbus, Opera, an OME-TIFF plate, ...) opens the same way. "Pack wells" leaves out
+  the rows and columns without a well that holds images, so sparse wells sit side by
+  side.
 - See a store's contents as a tree (`micro_glancer.tree`, and the Contents panel): a
   plate's wells and fields, a well's fields, an image's label images, a collection's
   series. Double-click a well to show it on its plate (or to open it whole), a field or
-  a series to open it, a label image to add it.
+  a series to open it, a label image to add it. For a microscope's own file it lists the
+  file's groups of images, a plate's wells, a group's images, its attachments and the
+  datasets derived from it beside it (a CQ1 measurement's MIP and Sum projections:
+  double-click one to add it as a layer).
+- Zoom out of images without stored levels quickly: "downsample online" in the Image
+  panel makes coarser levels as the image is read, by stride (every n-th pixel, the
+  default) or mean (smoother, slower). It is on by default for images whose stored
+  levels stop above 2048 pixels.
 - Read the values under the pointer, for every channel of every layer (for a label
   image, its id).
 - Save the whole view (camera, layers with their images, transforms, planes and
@@ -95,15 +105,19 @@ tile read.
 ## Using it
 
 ```
-micro-glancer PATH [PATH ...]
+micro-glancer PATH
 ```
 
-opens the app (also `python -m micro_glancer`), with the images as layers; File > Open,
-or dropping a folder or a .zip / .ozx on the window, adds more. The toolbar switches
-the views (XY, XZ, YZ), linked views, the projection and what it shows, the volume's
-density, shading and smooth sampling. The layers are on the left, the current layer's
-channels with their histograms on the right, its planes (z, t) at the bottom, and
-Help > Keys lists the keys.
+opens the app (also `python -m micro_glancer`) with one dataset: an OME-Zarr folder or
+.zip / .ozx, or a file micro-reader reads. Several paths are taken only when they are
+one dataset (an OME companion's TIFFs, a Leica XLEF's XLIFs); several datasets are
+refused, one at a time. File > Open or dropping a path on the window opens another;
+"Add layer" puts a second image on top. An image opens looking along z, without the
+projection. The toolbar switches the views (XY, XZ, YZ), the scale bar, linked views,
+the projection and what it shows, the volume's density, shading and smooth sampling.
+The layers are on the left; on the right the current layer's channels with their
+histograms and, below, its image (shape, pixel sizes with units, physical size); its
+planes (z, t) at the bottom; Help > Keys lists the keys.
 
 Drag to pan, scroll to zoom at the pointer, press F to fit, and press Page Up or Page
 Down to move through z (with Shift: t). Shift + scroll turns the view; [ and ] turn it
@@ -139,8 +153,12 @@ it (double-click the background or press Esc to clear it), and press O to switch
 outlines.
 
 A plate opens whole with every field of each well at its position; the Planes panel's
-"field" shows one field of every well instead ("all" goes back). The Contents panel on
-the left lists the wells, fields, series and label images of the store opened last.
+"field" shows one field of every well instead ("all" goes back), and "pack wells" leaves
+out the rows and columns without a well that holds images. Images open on a background
+thread: the status bar shows how many are read, and the window stays usable meanwhile. The Contents panel on
+the left lists the wells, fields, series and label images of the store opened last, or
+the groups, wells, images, attachments and related datasets of a file. A folder that
+holds a measurement and datasets derived from it (Yokogawa CQ1) opens the measurement.
 
 From Python:
 
@@ -188,6 +206,7 @@ v.open("plate.ome.zarr")        # a plate: its wells on a grid, every field at i
 print(v.plate()["wells"][:2])   # [{"name": "A1", "path": "A/1", "fields": [...]}, ...]
 v.set_field(1)                  # field 1 of every well
 v.set_field(None)               # every field again
+v.set_packed(True)              # without the rows and columns that hold no well
 v.show_well("B3")               # zoom onto a well
 print(v.pick(512, 384)["well"]) # ("B3", "B/3/7"): the well and the field under the point
 

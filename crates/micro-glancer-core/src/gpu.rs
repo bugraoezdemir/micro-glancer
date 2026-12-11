@@ -233,6 +233,12 @@ pub struct Gpu {
     blit: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
     blit_params: wgpu::Buffer,
+    /// Lays a small picture (the scale bar) over the frame: its pipeline (the blit's
+    /// bind group layout), its rectangle and the picture's texture, kept while its size
+    /// stays.
+    stamp: wgpu::RenderPipeline,
+    stamp_params: wgpu::Buffer,
+    stamp_texture: Option<(wgpu::Texture, u32, u32)>,
     sampler: wgpu::Sampler,
     /// The off-screen frames' readback buffer, kept between frames.
     readback: Option<wgpu::Buffer>,
@@ -439,6 +445,7 @@ impl Gpu {
         let gaps = background_pipeline(&device, format, GAP);
         let (cross, cross_params, cross_bind) = cross_pipeline(&device, format);
         let (blit, blit_layout, blit_params) = blit_pipeline(&device, format);
+        let (stamp, stamp_params) = stamp_pipeline(&device, format, &blit_layout);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("colour maps"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -463,6 +470,9 @@ impl Gpu {
             blit,
             blit_layout,
             blit_params,
+            stamp,
+            stamp_params,
+            stamp_texture: None,
             sampler,
             readback: None,
             atlas_mib: if options.atlas_mib == 0 {
@@ -1475,6 +1485,104 @@ impl Gpu {
         self.queue.submit([enc.finish()]);
     }
 
+    /// Lay `rgba` (RGBA8 rows, `w` x `h`) over the frame with its top-left corner at
+    /// target pixel (`x`, `y`), blended by its alpha (the scale bar). The rectangle must
+    /// lie within the target.
+    pub fn stamp(&mut self, f: &Frame, rgba: &[u8], w: u32, h: u32, x: u32, y: u32) {
+        if w == 0 || h == 0 || rgba.len() != (w * h * 4) as usize {
+            return;
+        }
+        if !matches!(&self.stamp_texture, Some((_, tw, th)) if *tw == w && *th == h) {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("stamp"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.stamp_texture = Some((texture, w, h));
+        }
+        let Some((texture, _, _)) = &self.stamp_texture else {
+            return;
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let data = [x as f32, y as f32, w as f32, h as f32];
+        self.queue
+            .write_buffer(&self.stamp_params, 0, bytemuck::cast_slice(&data));
+        let view = texture.create_view(&Default::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stamp"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.stamp_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stamp"),
+            });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stamp"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &f.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_scissor_rect(x, y, w, h);
+            pass.set_pipeline(&self.stamp);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
     /// Fill what no view covered (the gaps between views) with the frame colour.
     pub fn fill_gaps(&mut self, f: &Frame) {
         let mut enc = self
@@ -1962,6 +2070,85 @@ fn blit_pipeline(
         cache: None,
     });
     (pipeline, layout, params)
+}
+
+/// Lays a picture over the frame at its rectangle, blended by its alpha (the scale bar;
+/// see [`Gpu::stamp`]). Shares the blit's bind group layout; reads exact texels.
+fn stamp_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::BindGroupLayout,
+) -> (wgpu::RenderPipeline, wgpu::Buffer) {
+    let source = "struct P { rect: vec4<f32> }
+         @group(0) @binding(0) var<uniform> p: P;
+         @group(0) @binding(1) var t: texture_2d<f32>;
+         @group(0) @binding(2) var smp: sampler;
+         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+             let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+             let y = f32(i & 2u) * 2.0 - 1.0;
+             return vec4<f32>(x, y, 0.0, 1.0);
+         }
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+             let q = vec2<i32>(floor(pos.xy - p.rect.xy));
+             let size = vec2<i32>(p.rect.zw);
+             if (any(q < vec2<i32>(0)) || any(q >= size)) {
+                 discard;
+             }
+             return textureLoad(t, q, 0);
+         }";
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("stamp"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let params = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stamp"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("stamp"),
+        bind_group_layouts: &[Some(layout)],
+        ..Default::default()
+    });
+    let over = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("stamp"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(over),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multiview_mask: None,
+        multisample: wgpu::MultisampleState::default(),
+        cache: None,
+    });
+    (pipeline, params)
 }
 
 fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), ViewerError> {

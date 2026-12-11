@@ -41,12 +41,24 @@ def _pump(qapp, seconds=0.6):
         time.sleep(0.01)
 
 
+def _opened(qapp, win, timeout=30.0):
+    """Pump events until the window's background open is done."""
+    t0 = time.perf_counter()
+    _pump(qapp, 0.1)
+    while win.view.opening_now and time.perf_counter() - t0 < timeout:
+        _pump(qapp, 0.05)
+    assert not win.view.opening_now
+    _pump(qapp, 0.2)
+
+
 def test_the_app_window(qapp, images, monkeypatch):
     monkeypatch.setenv("MICRO_GLANCER_MODE", "offscreen")
     from micro_glancer.app import MainWindow
-    win = MainWindow([images["vol"], images["flat"]])
+    win = MainWindow([images["vol"]])
     win.show()
-    _pump(qapp)
+    _opened(qapp, win)
+    win.open_paths([images["flat"]], add=True)        # Add layer: a second image on top
+    _opened(qapp, win)
     v = win.view.viewer
     assert len(v.layers) == 2
     assert win.layer_panel.list.count() == 2
@@ -59,6 +71,8 @@ def test_the_app_window(qapp, images, monkeypatch):
     slider, _ = win.plane_panel._rows["z"]
     slider.setValue(7)
     assert v.position[0][1] == pytest.approx(7.0)
+    # the image panel shows the current layer's facts
+    assert win.info_panel.text("Shape").startswith("z ")
     # the toolbar
     win.linked.trigger()
     assert v.linked
@@ -93,6 +107,23 @@ def test_the_app_window(qapp, images, monkeypatch):
     win.close()
 
 
+def test_several_datasets_are_refused(qapp, images, monkeypatch):
+    """Two images dropped or named at once are two datasets: refused, nothing opened
+    (decision V-12); Add layer puts a second one on top."""
+    monkeypatch.setenv("MICRO_GLANCER_MODE", "offscreen")
+    from micro_glancer import ViewerError, one_dataset
+    from micro_glancer.app import MainWindow
+    with pytest.raises(ViewerError, match="several datasets"):
+        one_dataset([images["vol"], images["flat"]])
+    assert one_dataset([images["flat"]]) == str(images["flat"])
+    win = MainWindow([images["vol"], images["flat"]])
+    win.show()
+    _pump(qapp)
+    assert not win.view.viewer.layers
+    assert "several datasets" in win.status.text()
+    win.close()
+
+
 def test_the_add_and_open_buttons(qapp, images, monkeypatch):
     """The toolbar's Add layer (it calls the dialog with add=True: once killed the app)."""
     monkeypatch.setenv("MICRO_GLANCER_MODE", "offscreen")
@@ -103,18 +134,18 @@ def test_the_add_and_open_buttons(qapp, images, monkeypatch):
                         staticmethod(lambda *a, **k: images["flat"]))
     win = MainWindow([images["vol"]])
     win.show()
-    _pump(qapp)
+    _opened(qapp, win)
     actions = {a.text(): a for a in win.findChildren(QAction)}
     actions["Add layer"].trigger()
-    _pump(qapp, 0.3)
+    _opened(qapp, win)
     assert len(win.view.viewer.layers) == 2
     actions["Open"].trigger()                            # replaces the layers
-    _pump(qapp, 0.3)
+    _opened(qapp, win)
     assert len(win.view.viewer.layers) == 1
     monkeypatch.setattr(QFileDialog, "getExistingDirectory",
                         staticmethod(lambda *a, **k: str(images["flat"]) + "-missing"))
     actions["Add layer"].trigger()                       # an error: reported, no crash
-    _pump(qapp, 0.2)
+    _opened(qapp, win)
     assert "missing" in win.status.text() or win.view.viewer.error is None
     win.close()
 
@@ -250,4 +281,46 @@ def test_plates_in_the_app(qapp, plate, monkeypatch):  # noqa: F811
     win.contents.view.itemActivated.emit(f0.child(0), 0)
     _pump(qapp, 0.2)
     assert len(v.layers) == 2 and v.layers[1]["label"]
+    win.close()
+
+
+def test_a_plane_outside_the_layer_is_named_so():
+    """Layers share one z; where it lies outside a layer's planes the readout says so
+    instead of a negative index (Bugra's first test, 2026-12-11: 'z -4 / 0')."""
+    pytest.importorskip("PyQt6")
+    from micro_glancer.app import _plane_text
+    assert _plane_text(3.0, 10) == "3 / 9"
+    assert _plane_text(-4.0, 10) == "outside 0..9"
+    assert _plane_text(9.4, 10) == "9 / 9"
+    assert _plane_text(12.0, 10) == "outside 0..9"
+
+
+def test_opening_reports_progress_and_messages_go(qapp, images, monkeypatch):
+    """An image opens on a background thread: the status bar says so meanwhile and the
+    window answers; afterwards the message goes after a few seconds, and opening again
+    clears what an earlier one left (an error, the values under the pointer)."""
+    monkeypatch.setenv("MICRO_GLANCER_MODE", "offscreen")
+    import micro_glancer.app as app
+    win = app.MainWindow()
+    win.show()
+    _pump(qapp, 0.2)
+    win.open_paths([images["vol"]])
+    assert win.view.opening_now or win.view.viewer.layers
+    assert "opening vol.ome.zarr" in win.status.text() or win.view.viewer.layers
+    _opened(qapp, win)
+    assert len(win.view.viewer.layers) == 1
+    assert "opened vol.ome.zarr" in win.status.text()
+    assert not win.progress.isVisible()
+    win.note("an old error")
+    win._pick = "x=1 y=2  old values"
+    win._show()
+    assert "an old error" in win.status.text()
+    monkeypatch.setattr(app, "NOTE_SECONDS", 0.0)
+    win.note("gone soon")
+    _pump(qapp, 0.4)                                   # the status bar refreshes itself
+    assert "gone soon" not in win.status.text()
+    win.open_paths([images["flat"]])
+    assert "old values" not in win.status.text()
+    _opened(qapp, win)
+    assert "old values" not in win.status.text() and "an old error" not in win.status.text()
     win.close()

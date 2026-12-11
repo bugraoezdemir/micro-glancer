@@ -175,6 +175,37 @@ impl PlateInfo {
         (self.rows.len().max(r), self.columns.len().max(c))
     }
 
+    /// Each well's cell (row, column) on the grid that shows the plate, and that grid's
+    /// size (rows, columns). The plate's own layout, or with `packed` only the rows and
+    /// columns where a well holds images (`fields[i]` not empty for well `i`), in order,
+    /// so the wells sit side by side without the empty rows and columns between them.
+    pub fn cells<T>(&self, fields: &[Vec<T>], packed: bool) -> (Vec<[usize; 2]>, (usize, usize)) {
+        if !packed {
+            let cells = self.wells.iter().map(|w| [w.row, w.column]).collect();
+            return (cells, self.grid());
+        }
+        let used = |i: usize| fields.get(i).is_some_and(|f| !f.is_empty());
+        let mut rows: Vec<usize> = Vec::new();
+        let mut columns: Vec<usize> = Vec::new();
+        for (i, w) in self.wells.iter().enumerate() {
+            if used(i) {
+                rows.push(w.row);
+                columns.push(w.column);
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        columns.sort_unstable();
+        columns.dedup();
+        let at = |list: &[usize], v: usize| list.binary_search(&v).unwrap_or(0);
+        let cells = self
+            .wells
+            .iter()
+            .map(|w| [at(&rows, w.row), at(&columns, w.column)])
+            .collect();
+        (cells, (rows.len().max(1), columns.len().max(1)))
+    }
+
     /// The most fields any well has.
     pub fn field_count(&self) -> usize {
         self.wells.iter().map(|w| w.fields.len()).max().unwrap_or(0)
@@ -195,6 +226,11 @@ pub struct PlateLayout {
     /// Per well (in `info.wells`' order): its fields as placed in its cell (level-0
     /// pixels from the cell's corner); empty for a well left out.
     pub fields: Vec<Placed>,
+    /// Per well (in `info.wells`' order): its cell (row, column) on the grid shown; the
+    /// well's own row and column unless `packed`.
+    pub cells: Vec<[usize; 2]>,
+    /// Whether the rows and columns without a well holding images are left out.
+    pub packed: bool,
 }
 
 impl PlateLayout {
@@ -207,11 +243,9 @@ impl PlateLayout {
         if cy >= self.cell[0] || cx >= self.cell[1] {
             return None;
         }
-        let wi = self
-            .info
-            .wells
-            .iter()
-            .position(|w| w.row == r && w.column == c)?;
+        let wi = self.cells.iter().enumerate().position(|(i, &cell)| {
+            cell == [r, c] && self.fields.get(i).is_some_and(|p| !p.rels.is_empty())
+        })?;
         let placed = self.fields.get(wi)?;
         let k = placed.at(cx, cy)?;
         Some((wi, placed.rels[k].clone()))

@@ -23,6 +23,7 @@ Input (the view, and the current layer of several):
   the projection instead of the plane; P shows it and cycles what it shows (maximum
   intensity, volume, surfaces); Shift + P switches shading; - and + make the volume
   thinner or denser;
+- B: the scale bar (a round length with its label, bottom right).
 - L: linked views (the main view, its YZ and XZ companions and the projection in
   quarters, a crosshair where the planes cross); dragging, the wheel and Page Up /
   Page Down act in the view under the pointer;
@@ -150,6 +151,7 @@ class ViewerWidget(QWidget):
         self._poll.timeout.connect(self.update)
         self._open_job = None                   # the newest open_in_background's job
         self._open_done = None
+        self._open_add = False
         self._open_timer = QTimer(self)          # its progress and end, every 30 ms
         self._open_timer.setInterval(30)
         self._open_timer.timeout.connect(self._open_progress)
@@ -197,15 +199,17 @@ class ViewerWidget(QWidget):
             self._viewer.open(str(path))
         self._changed()
 
-    def open_in_background(self, path, done=None, field=None) -> None:
+    def open_in_background(self, path, done=None, field=None, add=False,
+                           packed=False) -> None:
         """Open the OME-Zarr image at ``path`` as the only layer without making the
         window wait: its metadata (a plate: every field's) is read on a background thread,
         ``opening`` reports progress meanwhile, then it is shown and fitted, and ``done``
         is called with None, or with the error, on the window's thread. A newer call
         replaces an older one still reading. ``field``: one field of every well of a plate
-        (None: every field at its position)."""
-        job = OpenJob(str(path), field)
-        self._open_job, self._open_done = job, done
+        (None: every field at its position). ``add``: added as a layer on top instead.
+        ``packed``: a plate without its rows and columns that hold no well."""
+        job = OpenJob(str(path), field, packed)
+        self._open_job, self._open_done, self._open_add = job, done, add
         job.start()                             # the core's own thread; this one polls
         self._open_timer.start()
 
@@ -228,7 +232,10 @@ class ViewerWidget(QWidget):
         done, self._open_done = self._open_done, None
         error = None
         try:
-            self.viewer.open_job(job)               # raises the reading's error, if any
+            if self._open_add:                      # raises the reading's error, if any
+                self.viewer.add_job(job)
+            else:
+                self.viewer.open_job(job)
         except ERRORS as exc:  # noqa: BLE001 (handed to `done`)
             # without its traceback: that holds this frame, whose `error` holds it back,
             # a cycle only Python's collector frees, on whichever thread it then runs
@@ -461,6 +468,9 @@ class ViewerWidget(QWidget):
             self._changed()
         elif key == K.Key_L:
             v.linked = not v.linked
+            self._changed()
+        elif key == K.Key_B:
+            v.scale_bar = not v.scale_bar
             self._changed()
         elif key == K.Key_M:
             v.mip = not v.mip

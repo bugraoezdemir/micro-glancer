@@ -24,4 +24,4 @@ serde_json = "1"
 # microgate checkout instead, add to .cargo/config.toml:
 #   [patch."https://github.com/bugraoezdemir/microgate"]
 #   microgate = { path = "<microgate>" }
-microgate = { git = "https://github.com/bugraoezdemir/microgate", rev = "34cb1c0b5f948ddf603b167e5ff037ee47b2b306" }
+microgate = { git = "https://github.com/bugraoezdemir/microgate", rev = "6193d893ca49ce1b4f568bec59e88614bc4f552c" }

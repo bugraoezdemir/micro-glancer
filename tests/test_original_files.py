@@ -129,3 +129,312 @@ def test_series_of_other_pixel_sizes_open_as_layers(tmp_path):
     w.set_view_state(state)
     assert [l["part"] for l in w.layers] == [0, 1]
     assert w.view_state() == state
+
+
+def test_one_z_plane_is_drawn_as_two_d(plane):
+    """micro-reader gives every image a z axis; with one plane it is no volume (Bugra's
+    first test, 2026-12-11: such a layer read 'z -4 / 0' and was cut away)."""
+    path, _ = plane
+    v = Viewer.offscreen(200, 160)
+    v.open(path)
+    assert not v.layers[0]["volume"]
+    assert ("z", 0.0, 1) in v.position
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory):
+    data = (np.arange(6 * 40 * 50) % 251).astype("uint8").reshape(6, 40, 50)
+    path = tmp_path_factory.mktemp("tiff") / "stack.ome.tif"
+    tifffile.imwrite(path, data, metadata={"axes": "ZYX"})
+    return str(path)
+
+
+def test_a_z_stack_is_a_volume(stack):
+    v = Viewer.offscreen(200, 160)
+    v.open(stack)
+    assert v.layers[0]["volume"]
+    assert v.image["levels"][0]["shape"][2] == 6
+
+
+def test_opening_starts_flat_without_projection(stack, plane):
+    """A new image opens as a plane along z: the projection and linked views of the
+    image before are not kept."""
+    v = Viewer.offscreen(200, 160)
+    v.open(stack)
+    v.mip = True
+    v.linked = True
+    v.open(plane[0])
+    assert not v.mip and not v.linked
+    v.mip = True
+    v.open(stack)
+    assert not v.mip
+
+
+def test_the_image_panel_shows_shape_pixel_sizes_and_size(stack):
+    """Bugra's first test (2026-12-11): shape, pixel sizes in z, y, x and the physical
+    size of the current layer."""
+    from micro_glancer.info import facts
+    # the stack has no pixel sizes: 1, no unit
+    v = Viewer.offscreen(200, 160)
+    v.open(stack)
+    rows = dict(facts(v.image))
+    assert rows["Shape"] == "t 1  c 1  z 6  y 40  x 50"
+    assert rows["Pixel size"] == "z 1  y 1  x 1  (no unit given)"
+    assert rows["Physical size"] == "z 6  y 40  x 50"
+    assert rows["Data type"] == "uint8"
+
+
+def test_the_image_panel_names_units(tmp_path):
+    data = np.zeros((3, 20, 30), "uint16")
+    path = tmp_path / "sized.ome.tif"
+    tifffile.imwrite(path, data, metadata={
+        "axes": "ZYX", "PhysicalSizeX": 0.25, "PhysicalSizeY": 0.5, "PhysicalSizeZ": 2.0,
+        "PhysicalSizeXUnit": "µm", "PhysicalSizeYUnit": "µm", "PhysicalSizeZUnit": "µm"})
+    from micro_glancer.info import facts
+    v = Viewer.offscreen(200, 160)
+    v.open(str(path))
+    rows = dict(facts(v.image))
+    assert rows["Pixel size"] == "z 2 µm  y 0.5 µm  x 0.25 µm"
+    assert rows["Physical size"] == "z 6 µm  y 10 µm  x 7.5 µm"
+
+
+def test_a_volume_without_levels_gets_levels_averaged_along_z_too(tmp_path):
+    """Bugra's first test (2026-12-11): turning a volume zoomed out was slow, because a
+    file without levels had no coarser one and every voxel was drawn. Averaged levels
+    (dyna's Mean) now shrink z as well, while its voxels stay no longer than y-x's."""
+    zz, yy, xx = np.mgrid[0:40, 0:300, 0:700]
+    data = ((zz * 5 + yy + xx) % 251).astype("uint8")
+    path = tmp_path / "deep.ome.tif"
+    tifffile.imwrite(path, data, metadata={"axes": "ZYX", "PhysicalSizeX": 0.5,
+                                           "PhysicalSizeY": 0.5, "PhysicalSizeZ": 1.0})
+    v = Viewer.offscreen(200, 160)
+    v.open(str(path))
+    levels = v.image["levels"]
+    shapes = [lv["shape"][2:] for lv in levels]
+    scales = [lv["scale"][2:] for lv in levels]
+    # 700 -> 350 -> 175; z waits one level (1 um against 0.5 um), then halves
+    assert shapes == [[40, 300, 700], [40, 150, 350], [20, 75, 175]]
+    assert scales == [[1.0, 0.5, 0.5], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]
+    # turned and projected, zoomed out, it draws (from the averaged levels)
+    v.set_orientation("xz")
+    v.mip = True
+    frame, stats = _settled(v)
+    assert stats[4] == 0
+    assert (frame[..., :3] != BACKGROUND).any()
+
+
+def test_the_scale_bar_is_drawn_bottom_right_in_the_images_unit(tmp_path):
+    """Decision V-13: a bar of a round length with its label, on the image."""
+    data = np.zeros((200, 300), "uint16")
+    path = tmp_path / "sized.ome.tif"
+    tifffile.imwrite(path, data, metadata={"axes": "YX", "PhysicalSizeX": 0.3,
+                                           "PhysicalSizeY": 0.3})
+    v = Viewer.offscreen(400, 300)
+    v.open(str(path))
+    plain, _ = _settled(v)
+    assert not v.scale_bar
+    v.scale_bar = True
+    frame, _ = _settled(v)
+    white = (frame[..., :3] == 255).all(axis=-1)
+    ys, xs = np.nonzero(white)
+    assert len(xs) > 50
+    # bottom right, nothing white elsewhere
+    assert xs.min() > 400 // 2 and ys.min() > 300 // 2
+    assert not (plain[..., :3] == 255).all(axis=-1).any()
+
+
+def _tiny_plate(path):
+    """A one-file OME-TIFF plate of 2 x 3 wells: A1 with two fields (1000, 2000), B3 with
+    one (3000); 40 x 50 pixels of 0.5 um each, no field positions."""
+    def image(i):
+        return (f'<Image ID="Image:{i}" Name="f{i}"><Pixels ID="Pixels:{i}" '
+                'DimensionOrder="XYZCT" Type="uint16" SizeX="50" SizeY="40" SizeZ="1" '
+                'SizeC="1" SizeT="1" PhysicalSizeX="0.5" PhysicalSizeY="0.5">'
+                f'<Channel ID="Channel:{i}:0" SamplesPerPixel="1"/>'
+                f'<TiffData IFD="{i}" PlaneCount="1"/></Pixels></Image>')
+
+    def sample(i, k):
+        return (f'<WellSample ID="WellSample:{i}" Index="{i}"><ImageRef ID="Image:{k}"/>'
+                '</WellSample>')
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>'
+           '<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">'
+           '<Plate ID="Plate:0" Name="tiny" Rows="2" Columns="3">'
+           f'<Well ID="Well:0" Row="0" Column="0">{sample(0, 0)}{sample(1, 1)}</Well>'
+           f'<Well ID="Well:1" Row="1" Column="2">{sample(2, 2)}</Well>'
+           '</Plate>' + "".join(image(i) for i in range(3)) + '</OME>')
+    with tifffile.TiffWriter(path) as tw:
+        for i in range(3):
+            tw.write(np.full((40, 50), 1000 * (i + 1), "uint16"),
+                     description=xml if i == 0 else None, metadata=None, contiguous=False)
+
+
+def _wells_seen(v):
+    """The value seen in each (well, field) across the view."""
+    w, h = v.size
+    seen = {}
+    for sy in range(2, h, 4):
+        for sx in range(2, w, 4):
+            p = v.pick(sx + 0.5, sy + 0.5)
+            value = p["values"][0]["value"] if p["values"] else None
+            if p.get("well") and value:
+                seen.setdefault(p["well"], set()).add(value)
+    return seen
+
+
+def test_a_plate_in_a_file_opens_as_a_plate(tmp_path):
+    """A file that describes a plate opens as one: its wells on the plate's grid, each
+    well's fields in its cell (not every field of every well on one spot), the well and
+    field under the pointer; packed, the empty rows and columns are left out."""
+    path = str(tmp_path / "tiny.ome.tif")
+    _tiny_plate(path)
+    v = Viewer.offscreen(400, 300)
+    v.open(path)
+    assert len(v.layers) == 1 and v.layers[0]["plate"]
+    info = v.plate()
+    assert info["name"] == "tiny" and info["grid"] == (2, 3) and info["fields"] == 2
+    assert {w["name"]: w["fields"] for w in info["wells"]} == {"A1": ["0", "1"], "B3": ["0"]}
+    ny, nx = v.image["levels"][0]["shape"][-2:]
+    assert ny >= 2 * 40 and nx >= 3 * 2 * 50          # A1's two fields side by side
+    assert v.image["levels"][0]["scale"][-2:] == [0.5, 0.5]
+    v.set_contrast(0.0, 4000.0)
+    v.fit()
+    v.settle(30.0)
+    want = {("A1", "field 0"): {1000.0}, ("A1", "field 1"): {2000.0},
+            ("B3", "field 0"): {3000.0}}
+    assert _wells_seen(v) == want
+    v.set_packed(True)
+    assert v.plate()["shown"] == (2, 2) and len(v.layers) == 1
+    v.fit()
+    v.settle(30.0)
+    assert _wells_seen(v) == want
+    v.set_field(1)                                       # one field: A1's second
+    assert v.plate()["field"] == 1 and v.plate()["packed"]
+    v.fit()
+    v.settle(30.0)
+    assert _wells_seen(v) == {("A1", "field 1"): {2000.0}}
+
+
+# ------------------------------------------------------------------ Contents of a file
+
+def _cq1_like(folder):
+    """Yokogawa CQ1's layout, small: the measurement's companion lists its TIFF under its
+    own UUID; the MIP and Sum projections' companions carry the same UUID and list their
+    TIFFs under others (micro-reader's main-data rule, Bugra 2026-12-11)."""
+    import os
+    os.makedirs(folder, exist_ok=True)
+    paths = []
+    for k, (name, listed) in enumerate((("MeasurementResult", "a"),
+                                        ("MeasurementResultMIP", "b"),
+                                        ("MeasurementResultSum", "c"))):
+        tifffile.imwrite(os.path.join(folder, f"{name}.ome.tif"),
+                         np.full((30, 40), 1000 * (k + 1), "uint16"), ome=False,
+                         metadata=None)
+        xml = (f'<?xml version="1.0"?>\n<OME xmlns="http://www.openmicroscopy.org/Schemas/'
+               f'OME/2016-06" UUID="urn:uuid:a"><Image ID="Image:0" Name="{name}">'
+               '<Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint16" SizeX="40" '
+               'SizeY="30" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" '
+               'SamplesPerPixel="1"/><TiffData IFD="0" PlaneCount="1">'
+               f'<UUID FileName="{name}.ome.tif">urn:uuid:{listed}</UUID></TiffData>'
+               '</Pixels></Image></OME>')
+        path = os.path.join(folder, f"{name}.ome.xml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(xml)
+        paths.append(path)
+    return paths
+
+
+def test_contents_of_a_file_list_its_groups(tmp_path):
+    from micro_glancer.contents import file_tree
+    path = _two_series(tmp_path / "zooms.ome.tif", [2.0, 0.5])
+    v = Viewer.offscreen(200, 160)
+    v.open(path)
+    t = file_tree(v, path)
+    assert t["kind"] == "file" and t["name"] == "zooms.ome.tif" and t["format"]
+    assert [(c["kind"], c["part"]) for c in t["children"]] == [("part", 0), ("part", 1)]
+    assert v.layers[0]["file"] == {"format": t["format"], "attachments": [], "related": []}
+    assert file_tree(v, tmp_path / "elsewhere.tif") is None
+
+
+def test_contents_of_a_file_show_a_groups_images(tmp_path):
+    from micro_glancer.contents import file_tree, open_node
+    path = _two_series(tmp_path / "same.ome.tif", [0.5, 0.5])
+    v = Viewer.offscreen(200, 160)
+    v.open(path)
+    group = file_tree(v, path)["children"][0]
+    assert group["kind"] == "group" and [m["index"] for m in group["children"]] == [0, 1]
+    rects = v.members()["rects"]
+    second = group["children"][1]
+    assert open_node(v, second) == f"image {second['name']}"
+    px = v.image["levels"][0]["scale"][-1]              # world units per pixel
+    y0, x0, y1, x1 = (r * px for r in rects[1])
+    cx, cy = v.center
+    assert x0 - px <= cx <= x1 and y0 - px <= cy <= y1   # its image, centred
+
+
+def test_contents_of_a_plate_file_show_its_wells(tmp_path):
+    from micro_glancer.contents import file_tree, open_node
+    path = str(tmp_path / "tiny.ome.tif")
+    _tiny_plate(path)
+    v = Viewer.offscreen(400, 300)
+    v.open(path)
+    plate = file_tree(v, path)["children"][0]
+    assert plate["kind"] == "plate" and plate["name"]
+    wells = {w["name"]: w for w in plate["children"]}
+    assert set(wells) == {"A1", "B3"} and wells["A1"]["fields"] == ["0", "1"]
+    v.fit()
+    whole = v.camera[2]
+    assert open_node(v, wells["B3"]) == "well B3"
+    assert v.camera[2] < whole                            # zoomed onto the well
+
+
+def test_contents_list_the_datasets_derived_from_a_file(tmp_path):
+    from micro_glancer.contents import file_tree, open_node
+    main, mip, total = _cq1_like(str(tmp_path / "cq1"))
+    v = Viewer.offscreen(200, 160)
+    v.open(main)
+    assert len(v.layers) == 1
+    import os
+    related = [os.path.normcase(p) for p in v.layers[0]["file"]["related"]]
+    assert related == [os.path.normcase(mip), os.path.normcase(total)]
+    t = file_tree(v, main)
+    nodes = [c for c in t["children"] if c["kind"] == "related"]
+    assert [n["name"] for n in nodes] == ["MeasurementResultMIP.ome.xml",
+                                          "MeasurementResultSum.ome.xml"]
+    assert "added as a layer" in open_node(v, nodes[0])
+    assert len(v.layers) == 2
+
+
+def test_a_folder_of_a_measurement_and_its_projections_opens_the_measurement(tmp_path):
+    main, mip, total = _cq1_like(str(tmp_path / "cq1"))
+    v = Viewer.offscreen(200, 160)
+    v.open(str(tmp_path / "cq1"))
+    assert len(v.layers) == 1
+    v.set_contrast(0.0, 4000.0)
+    v.fit()
+    v.settle(30.0)
+    p = v.pick(100.0, 80.0)
+    assert p["values"][0]["value"] == 1000.0              # the measurement, not a projection
+    assert len(v.layers[0]["file"]["related"]) == 2
+
+
+def test_the_contents_panel_shows_a_file(qapp_or_skip, tmp_path):
+    from micro_glancer.contents import ContentsPanel
+    path = str(tmp_path / "tiny.ome.tif")
+    _tiny_plate(path)
+    v = Viewer.offscreen(400, 300)
+    v.open(path)
+    panel = ContentsPanel()
+    t = panel.show_file(v, path)
+    top = panel.view.topLevelItem(0)
+    assert t is not None and top.text(0) == f"{t['format']}: tiny.ome.tif"
+    plate = top.child(0)
+    assert plate.text(0).startswith("plate: ")
+    assert sorted(plate.child(k).text(0) for k in range(plate.childCount())) == [
+        "A1  (2 fields)", "B3  (1 field)"]
+    assert panel.info.text() == f"{t['format']}: 1 groups"
+
+
+@pytest.fixture(scope="module")
+def qapp_or_skip():
+    qt = pytest.importorskip("PyQt6.QtWidgets")
+    return qt.QApplication.instance() or qt.QApplication([])

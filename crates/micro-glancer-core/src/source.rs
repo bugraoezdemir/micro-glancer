@@ -23,7 +23,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use microgate::arrays::{read, Cast, DType, Mean, Source as _, SourceRef};
@@ -37,7 +37,7 @@ use crate::mosaic::{
     Placed,
 };
 use crate::placement::{placement, Scene};
-use crate::plate::{par_map, PlateInfo, PlateLayout};
+use crate::plate::{par_map, PlateInfo, PlateLayout, WellInfo};
 use crate::ViewerError;
 
 fn err(e: impl std::fmt::Display) -> ViewerError {
@@ -349,6 +349,26 @@ impl Level {
     }
 }
 
+impl Level {
+    /// Per axis, the world length of one index step: the lengths of the y-x placement's
+    /// columns for y and x, the matrix's diagonal for the others.
+    pub fn scales(&self) -> Vec<f64> {
+        let n = self.shape.len();
+        let m = &self.to_world.m;
+        (0..n)
+            .map(|a| {
+                if a + 1 == n {
+                    m[0][0].hypot(m[1][0])
+                } else if a + 2 == n {
+                    m[0][1].hypot(m[1][1])
+                } else {
+                    self.lead[a].0.abs()
+                }
+            })
+            .collect()
+    }
+}
+
 /// The decode unit of the Zarr array at `location` with `n` axes (see [`Level::unit`]):
 /// the inner chunk of a sharding codec, else the chunk grid (v3) or `chunks` (v2).
 fn decode_unit(location: &Location, n: usize) -> Option<Vec<u64>> {
@@ -414,7 +434,7 @@ pub struct Source {
     pub signed: bool,
     /// Where the image is (for its label images); None for a file opened through
     /// microgate (the microscopes' own formats have no label images).
-    location: Option<Location>,
+    pub(crate) location: Option<Location>,
     /// A plate: its layout (the image is its wells on a grid).
     pub plate: Option<PlateLayout>,
     /// A well or a collection: its members, each at its position (see `mosaic.rs`).
@@ -424,6 +444,130 @@ pub struct Source {
     /// image's); None for OME-Zarr.
     pub part: Option<usize>,
     pub part_name: Option<String>,
+    /// Per axis, the unit of its world coordinates as the image gives it (NGFF's axis
+    /// unit, or the file's pixel size unit), None where it gives none.
+    pub units: Vec<Option<String>>,
+    /// Its zoomed-out levels made online, after the stored ones (see [`Downsample`]).
+    pub overview: Overview,
+    /// A file read through microgate: what the Contents panel lists beside its groups
+    /// (None for OME-Zarr).
+    pub file: Option<FileFacts>,
+}
+
+/// A file read through microgate, beside its groups of images: its format, the
+/// attachments it holds (images that are not data: a label, a macro picture), and the
+/// datasets derived from it that its folder holds (Yokogawa CQ1's projections beside
+/// its measurement: they open on their own, see micro-reader's `folders::main_data`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileFacts {
+    pub format: String,
+    pub attachments: Vec<String>,
+    pub related: Vec<PathBuf>,
+}
+
+impl FileFacts {
+    fn of(path: &Path, file: &microgate::File) -> Self {
+        let attachments = file
+            .images()
+            .iter()
+            .filter(|im| im.attachment)
+            .map(|im| im.name.clone())
+            .collect();
+        Self {
+            format: file.format().to_string(),
+            attachments,
+            related: related_sets(path),
+        }
+    }
+}
+
+/// The datasets derived from the one at `path` (an index file, or a folder that opens
+/// its main data): the other OME companions beside it that share its UUID.
+pub fn related_sets(path: &Path) -> Vec<PathBuf> {
+    use microgate::reader::folders::derived_sets;
+    if !path.is_dir() {
+        return derived_sets(path);
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| derived_sets(p))
+        .find(|d| !d.is_empty())
+        .unwrap_or_default()
+}
+
+/// A volume without stored levels gets levels made online (z too) until its larger side
+/// in y-x is at most this many voxels: zoomed out, its bricks are then few.
+const VOLUME_COARSEST: u64 = 256;
+/// A plane image's levels made online go on until its larger side is at most this.
+const PLANE_COARSEST: u64 = 2048;
+
+/// How an image's zoomed-out levels are made online where its stored levels stop above
+/// the overview size (an image without levels, a plate, a mosaic of fields; Bugra,
+/// 2026-12-11): every f-th pixel (`Stride`: read by stepped reads, so a file's image
+/// decodes only the rows and tiles that hold them; fast), the average of each f x f
+/// block (`Mean`: smoother, reads every pixel), or none (`Off`: zoomed out reads the
+/// coarsest stored level). A label image is always strided (an average mixes its ids).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Downsample {
+    Off,
+    #[default]
+    Stride,
+    Mean,
+}
+
+impl Downsample {
+    /// Its name ("off", "stride", "mean").
+    pub fn name(self) -> &'static str {
+        match self {
+            Downsample::Off => "off",
+            Downsample::Stride => "stride",
+            Downsample::Mean => "mean",
+        }
+    }
+
+    /// The one named `name`.
+    pub fn named(name: &str) -> Result<Self, ViewerError> {
+        match name {
+            "off" => Ok(Downsample::Off),
+            "stride" => Ok(Downsample::Stride),
+            "mean" => Ok(Downsample::Mean),
+            other => Err(err(format!(
+                "downsampling {other:?}: one of \"off\", \"stride\", \"mean\""
+            ))),
+        }
+    }
+}
+
+/// How a layer opens, as chosen for it: a plate's wells packed (see
+/// [`PlateInfo::cells`]), and how its zoomed-out levels are made online (None: by
+/// default, `Stride` where the stored levels stop above the overview size).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Choices {
+    pub packed: bool,
+    pub downsample: Option<Downsample>,
+}
+
+/// An image's zoomed-out levels made online (see [`Downsample`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overview {
+    /// what was chosen (None: the default)
+    pub chosen: Option<Downsample>,
+    /// how its levels are made: the choice, else the default
+    pub how: Downsample,
+    /// its stored levels stop above the overview size: levels are made unless `Off`
+    pub needed: bool,
+    /// how many levels were made (after the stored ones)
+    pub made: usize,
 }
 
 /// [`Source::open_field`]'s field for every field of each well.
@@ -496,8 +640,12 @@ fn file_member(file: &Arc<microgate::File>, i: usize) -> Result<Member, String> 
         return Err(format!("{}: a plane needs at least two axes", info.name));
     }
     let channel_axis = info.axes.find('c');
-    // z is the volume's axis when it sits right before y, as in an OME-Zarr image
-    let z_axis = info.axes.find('z').filter(|&z| z + 3 == n);
+    // z is the volume's axis when it sits right before y, as in an OME-Zarr image, and
+    // holds more than one plane (one plane is drawn as 2-D)
+    let z_axis = info
+        .axes
+        .find('z')
+        .filter(|&z| z + 3 == n && info.levels[0].shape[z] > 1);
     let value = |list: &[(char, microgate::reader::Quantity)], a: char| {
         list.iter().find(|(k, _)| *k == a).map(|(_, q)| q.value)
     };
@@ -514,6 +662,16 @@ fn file_member(file: &Arc<microgate::File>, i: usize) -> Result<Member, String> 
         .axes
         .chars()
         .map(|a| value(&md.position, a).unwrap_or(0.0))
+        .collect();
+    let units: Vec<Option<String>> = info
+        .axes
+        .chars()
+        .map(|a| {
+            md.pixel_sizes
+                .iter()
+                .find(|(k, q)| *k == a && q.value > 0.0)
+                .map(|(_, q)| q.unit.to_string())
+        })
         .collect();
     let shape0 = &info.levels[0].shape;
     let mut arrays = Vec::new();
@@ -559,9 +717,92 @@ fn file_member(file: &Arc<microgate::File>, i: usize) -> Result<Member, String> 
         paths: (0..info.levels.len()).map(|l| l.to_string()).collect(),
         omero: Some(serde_json::json!({ "channels": listed })),
         version: format!("{} (micro-reader)", file.format()),
+        units,
         arrays,
         matrices,
     })
+}
+
+/// A plate's fields: each with its well's index in the plate's wells.
+type WellFields = Vec<(usize, Member)>;
+
+/// Image `i`'s index value `key` ("plate", "well", "field", ...), if it has one.
+fn index_value(file: &microgate::File, i: usize, key: &str) -> Option<i64> {
+    file.images()[i]
+        .index
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|&(_, v)| v)
+}
+
+/// Plate `p` of `file` (acquisition `a` of it, when the plate is split by acquisition)
+/// as an NGFF plate opens (see `plate.rs`): its layout and wells, and the fields `images`
+/// (image index, member) of each well, with their well's index; only field `field` of
+/// each well unless [`ALL_FIELDS`]. A well lists every field it holds, shown or not. The
+/// plate's name ("plate" when it has none), with its acquisition.
+fn file_plate(
+    file: &microgate::File,
+    (p, a): (i64, Option<i64>),
+    images: Vec<(usize, Member)>,
+    field: usize,
+) -> Result<(PlateInfo, WellFields, String), ViewerError> {
+    let plate = usize::try_from(p)
+        .ok()
+        .and_then(|p| file.plates().get(p))
+        .ok_or_else(|| {
+            err(format!(
+                "plate {p}: the file describes {}",
+                file.plates().len()
+            ))
+        })?;
+    let mut wells: Vec<WellInfo> = plate
+        .wells
+        .iter()
+        .map(|w| WellInfo {
+            path: w.name.clone(),
+            name: w.name.clone(),
+            row: w.row,
+            column: w.column,
+            fields: Vec::new(),
+        })
+        .collect();
+    let mut ok = Vec::new();
+    for (i, mut m) in images {
+        let Some(wi) = index_value(file, i, "well")
+            .and_then(|w| usize::try_from(w).ok())
+            .filter(|&w| w < wells.len())
+        else {
+            continue;
+        };
+        let f = index_value(file, i, "field").unwrap_or(0);
+        m.rel = f.to_string();
+        wells[wi].fields.push(m.rel.clone());
+        if field == ALL_FIELDS || i64::try_from(field).is_ok_and(|k| k == f) {
+            ok.push((wi, m));
+        }
+    }
+    let base = if plate.name.is_empty() {
+        "plate".to_string()
+    } else {
+        format!("plate {}", plate.name)
+    };
+    let name = match a {
+        Some(a) => format!("{base} acquisition {a}"),
+        None => base,
+    };
+    let info = PlateInfo {
+        name: Some(plate.name.clone()).filter(|n| !n.is_empty()),
+        rows: plate.row_names.clone(),
+        columns: plate.column_names.clone(),
+        wells,
+    };
+    if ok.is_empty() {
+        return Err(err(format!(
+            "{name} has no field {field} in any well (at most {} fields)",
+            info.field_count()
+        )));
+    }
+    Ok((info, ok, name))
 }
 
 /// Whether `path` opens through microgate as one of the microscopes' own formats: not an
@@ -584,6 +825,48 @@ fn gate() -> &'static microgate::Gate {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         microgate::Gate::with_budget(memory / 4, threads)
     })
+}
+
+/// The one dataset `paths` make up (decision V-12): the path itself when there is one;
+/// for several, the first of them whose file reads all the others (its file set's
+/// members and side files: the TIFFs of an OME companion, a Leica XLEF's XLIFs). Paths
+/// that are several datasets are refused, naming them: open one dataset at a time.
+pub fn one_dataset(paths: &[PathBuf]) -> Result<PathBuf, ViewerError> {
+    let (first, rest) = paths.split_first().ok_or_else(|| err("no path given"))?;
+    if rest.is_empty() {
+        return Ok(first.clone());
+    }
+    let key = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let wanted: Vec<PathBuf> = paths.iter().map(|p| key(p)).collect();
+    for (i, path) in paths.iter().enumerate() {
+        if !is_original(path) || path.is_dir() {
+            continue;
+        }
+        let Ok(file) = gate().open(path) else {
+            continue;
+        };
+        let mut covered: Vec<PathBuf> = file
+            .member_files()
+            .into_iter()
+            .chain(file.side_files())
+            .map(|p| key(&p))
+            .collect();
+        covered.push(wanted[i].clone());
+        if wanted.iter().all(|w| covered.contains(w)) {
+            return Ok(path.clone());
+        }
+    }
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into())
+        })
+        .collect();
+    Err(err(format!(
+        "several datasets: {}; open one dataset at a time (Add layer puts another on top)",
+        names.join(", ")
+    )))
 }
 
 pub(crate) fn locate(path: &Path) -> Location {
@@ -681,8 +964,12 @@ fn channels_from(omero: Option<&Value>, n: usize) -> Vec<ChannelInfo> {
         .collect()
 }
 
-/// The channel axis and the z axis (see the module's notes) of axes `ms`.
-pub(crate) fn axis_roles(ms: &microgate::ozp::Multiscale) -> (Option<usize>, Option<usize>) {
+/// The channel axis and the z axis (see the module's notes) of axes `ms`, whose finest
+/// level has `shape0`: a z of one plane is no volume's z (the image is drawn as 2-D).
+pub(crate) fn axis_roles(
+    ms: &microgate::ozp::Multiscale,
+    shape0: &[u64],
+) -> (Option<usize>, Option<usize>) {
     let n = ms.axes.len();
     let y = n - 2;
     let channel_axis = ms.axes[..y]
@@ -692,7 +979,8 @@ pub(crate) fn axis_roles(ms: &microgate::ozp::Multiscale) -> (Option<usize>, Opt
     let z_axis = (n >= 3)
         .then_some(n - 3)
         .filter(|&a| Some(a) != channel_axis)
-        .filter(|&a| ms.axes[a].kind.as_deref() == Some("space") || ms.axes[a].name == "z");
+        .filter(|&a| ms.axes[a].kind.as_deref() == Some("space") || ms.axes[a].name == "z")
+        .filter(|&a| shape0.get(a).is_some_and(|&s| s > 1));
     (channel_axis, z_axis)
 }
 
@@ -742,25 +1030,38 @@ impl Source {
         field: usize,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
+        Self::open_with(path, field, Choices::default(), progress)
+    }
+
+    /// As [`Source::open_counted`], as `choices` says: a plate's rows and columns without
+    /// a well that holds images left out (see [`PlateInfo::cells`]), the zoomed-out levels
+    /// made online (see [`Downsample`]).
+    pub fn open_with(
+        path: &Path,
+        field: usize,
+        choices: Choices,
+        progress: &Progress,
+    ) -> Result<Self, ViewerError> {
         if is_original(path) {
             // the file's first group (Opened opens every group as a layer)
-            return Ok(Self::open_file(path, Some(0), progress)?.remove(0));
+            return Ok(Self::open_file(path, Some(0), field, choices, progress)?.remove(0));
         }
         let location = locate(path);
         if let Some(info) = PlateInfo::read(&location) {
-            return Self::open_plate(location, info, field, progress);
+            return Self::open_plate(location, info, field, choices, progress);
         }
         if let Some(members) = group_members(&location) {
-            return Self::open_group(location, members, progress);
+            return Self::open_group(location, members, choices.downsample, progress);
         }
         progress.start(1);
-        let opened = Self::open_image(location);
+        let opened = Self::open_image(location, choices.downsample);
         progress.tick();
         opened
     }
 
-    /// One image (not a plate or a group).
-    fn open_image(location: Location) -> Result<Self, ViewerError> {
+    /// One image (not a plate or a group), with levels made online after its stored ones
+    /// where those stop above the overview size (see [`Downsample`], `chosen`).
+    fn open_image(location: Location, chosen: Option<Downsample>) -> Result<Self, ViewerError> {
         let image = Image::at(location.clone()).map_err(err)?;
         let label = image.image_label.is_some();
         let mut signed = false;
@@ -774,13 +1075,15 @@ impl Source {
         }
         let axes: Vec<String> = ms.axes.iter().map(|a| a.name.clone()).collect();
         let y = n - 2;
-        let (channel_axis, z_axis) = axis_roles(ms);
+        let shape0 = image.level_array(0, 0).map_err(err)?.shape().to_vec();
+        let (channel_axis, z_axis) = axis_roles(ms, &shape0);
         // its place among its neighbours (NGFF 0.6: its owner's scene; a label image: its
         // image's), applied after every level's matrix
         let place = placement(&location, &image);
         let mut levels = Vec::new();
         let mut texel = None;
         let mut dtype_name = String::new();
+        let mut last = None;
         for (l, lv) in ms.levels.iter().enumerate() {
             let zarr = image.level_array(0, l).map_err(err)?;
             let shape = zarr.shape().to_vec();
@@ -816,8 +1119,8 @@ impl Source {
                 Some(t) => (dtype != t.dtype()).then_some(t.dtype()),
             };
             let array: SourceRef = match cast {
-                Some(to) => Arc::new(Cast::new(source, to).map_err(err)?),
-                None => source,
+                Some(to) => Arc::new(Cast::new(source.clone(), to).map_err(err)?),
+                None => source.clone(),
             };
             let placed;
             let m = match &place {
@@ -828,6 +1131,7 @@ impl Source {
                 None => &lv.matrix,
             };
             let unit = decode_unit(&location.child(&lv.path), n);
+            last = Some((source, m.clone(), lv.path.clone()));
             levels.push(Level::placed(
                 lv.path.clone(),
                 shape,
@@ -838,6 +1142,38 @@ impl Source {
             )?);
         }
         let texel = texel.ok_or_else(|| err("the image has no levels"))?;
+        let mut overview = Overview::default();
+        if let Some((stored, m, path)) = last {
+            let base = levels[levels.len() - 1].array.clone();
+            let lv = &levels[levels.len() - 1];
+            let (v, t) = (
+                (lv.to_world.m[0][0], lv.to_world.m[1][1]),
+                (lv.to_world.m[0][2], lv.to_world.m[1][2]),
+            );
+            let coarsest = if z_axis.is_some() {
+                VOLUME_COARSEST
+            } else {
+                PLANE_COARSEST
+            };
+            overview = Self::overview_of(chosen, &base, n, coarsest, label);
+            // a level that is not axis-aligned in y-x (turned, sheared) gets none
+            let aligned_yx = lv.to_world.m[0][1] == 0.0 && lv.to_world.m[1][0] == 0.0;
+            if aligned_yx {
+                let made = Self::made_levels(
+                    overview.how,
+                    &base,
+                    &[(stored, [0, 0])],
+                    texel,
+                    (v, t),
+                    &m,
+                    (n, z_axis, true),
+                    coarsest,
+                    &path,
+                )?;
+                overview.made = made.len();
+                levels.extend(made);
+            }
+        }
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
         let omero = image.omero.as_ref();
@@ -862,6 +1198,9 @@ impl Source {
         Ok(Self {
             part: None,
             part_name: None,
+            units: ms.axes.iter().map(|a| a.unit.clone()).collect(),
+            overview,
+            file: None,
             label,
             signed,
             location: Some(location),
@@ -885,10 +1224,14 @@ impl Source {
     /// scanners, ...), read through microgate (Workplan V12), opened whole (decision V-7):
     /// its images (a slide's label or macro picture aside, V-9) in groups that fit
     /// together (same axes, channels and pixel size, decision V-7b), each group one
-    /// image with its members at their positions, in the file's order; `part` picks one
-    /// group (a saved view's layer). A tiled scene opens stitched (V-8). The axes are
-    /// micro-reader's t, c, z, y, x, with RGB samples as channels, as eubi-bridge
-    /// converts them. Images micro-reader cannot read yet are named as left out.
+    /// image with its members at their positions, in the file's order; then each plate
+    /// the file describes (one per plate and acquisition) as one image, its wells on the
+    /// plate's grid as an NGFF plate opens (see `plate.rs`; field `field` of each well,
+    /// or every field at its position; `packed`: without the empty rows and columns).
+    /// `part` picks one group or plate (a saved view's layer). A tiled scene opens
+    /// stitched (V-8). The axes are micro-reader's t, c, z, y, x, with RGB samples as
+    /// channels, as eubi-bridge converts them. Images micro-reader cannot read yet are
+    /// named as left out.
     ///
     /// Placed as its converted OME-Zarr is: level 0's scale is the file's pixel sizes
     /// (1 where it gives none, in the units it gives) and its translation the image's
@@ -898,6 +1241,8 @@ impl Source {
     pub fn open_file(
         path: &Path,
         part: Option<usize>,
+        field: usize,
+        choices: Choices,
         progress: &Progress,
     ) -> Result<Vec<Self>, ViewerError> {
         let options = microgate::OpenOptions {
@@ -909,23 +1254,64 @@ impl Source {
             .filter(|&i| !file.images()[i].attachment)
             .collect();
         progress.start(picked.len());
-        let opened: Vec<Result<Member, String>> = picked
+        let opened: Vec<(usize, Result<Member, String>)> = picked
             .iter()
             .map(|&i| {
                 let m = file_member(&file, i);
                 progress.tick();
-                m
+                (i, m)
             })
             .collect();
+        // an image in a well of a plate the file describes goes to that plate, the others
+        // into groups
+        let on_plate = |i: usize| {
+            index_value(&file, i, "well").is_some()
+                && file.plates().len() > index_value(&file, i, "plate").unwrap_or(0) as usize
+        };
         let mut skipped = Vec::new();
         let mut members = Vec::new();
-        for o in opened {
+        let mut by_plate: Vec<(i64, WellFields)> = Vec::new();
+        for (i, o) in opened {
             match o {
+                Ok(m) if on_plate(i) => {
+                    let p = index_value(&file, i, "plate").unwrap_or(0);
+                    match by_plate.iter_mut().find(|(k, _)| *k == p) {
+                        Some((_, list)) => list.push((i, m)),
+                        None => by_plate.push((p, vec![(i, m)])),
+                    }
+                }
                 Ok(m) => members.push(m),
                 Err(e) => skipped.push(e),
             }
         }
-        if members.is_empty() {
+        // a plate is one layer; it splits by acquisition only when a field of a well was
+        // taken in several (a CQ1 file names one acquisition per well)
+        let mut plated: Vec<((i64, Option<i64>), WellFields)> = Vec::new();
+        for (p, list) in by_plate {
+            let key = |i: usize| {
+                (
+                    index_value(&file, i, "well"),
+                    index_value(&file, i, "field"),
+                )
+            };
+            let mut seen = std::collections::HashMap::new();
+            let repeated = list.iter().any(|(i, _)| {
+                let a = index_value(&file, *i, "acquisition");
+                seen.insert(key(*i), a).is_some_and(|b| b != a)
+            });
+            if !repeated {
+                plated.push(((p, None), list));
+                continue;
+            }
+            for (i, m) in list {
+                let a = Some(index_value(&file, i, "acquisition").unwrap_or(0));
+                match plated.iter_mut().find(|(k, _)| *k == (p, a)) {
+                    Some((_, l)) => l.push((i, m)),
+                    None => plated.push(((p, a), vec![(i, m)])),
+                }
+            }
+        }
+        if members.is_empty() && plated.is_empty() {
             return Err(err(format!(
                 "{}: no image could be read{}",
                 path.display(),
@@ -936,13 +1322,18 @@ impl Source {
                 }
             )));
         }
-        let groups = crate::mosaic::groups(members);
+        let groups = if members.is_empty() {
+            Vec::new()
+        } else {
+            crate::mosaic::groups(members)
+        };
+        let ngroups = groups.len();
+        let total = ngroups + plated.len();
         if let Some(k) = part {
-            if k >= groups.len() {
+            if k >= total {
                 return Err(err(format!(
-                    "{}: no group {k} of images ({} groups)",
+                    "{}: no group {k} of images ({total} groups)",
                     path.display(),
-                    groups.len()
                 )));
             }
         }
@@ -952,10 +1343,25 @@ impl Source {
                 continue;
             }
             let name = group[0].name.clone();
-            let mut source = Self::from_members(group, skipped.clone(), None)?;
+            let mut source = Self::from_members(group, skipped.clone(), None, choices.downsample)?;
             source.part = Some(k);
             source.part_name = Some(name);
             out.push(source);
+        }
+        for (j, ((p, a), images)) in plated.into_iter().enumerate() {
+            let k = ngroups + j;
+            if part.is_some_and(|q| q != k) {
+                continue;
+            }
+            let (info, ok, name) = file_plate(&file, (p, a), images, field)?;
+            let mut source = Self::plate_from(info, ok, skipped.clone(), field, choices, None)?;
+            source.part = Some(k);
+            source.part_name = Some(name);
+            out.push(source);
+        }
+        let facts = FileFacts::of(path, &file);
+        for s in &mut out {
+            s.file = Some(facts.clone());
         }
         Ok(out)
     }
@@ -974,8 +1380,122 @@ impl Source {
             .collect()
     }
 
+    /// The levels made online after the last stored one (see [`Downsample`]): by 2, 4,
+    /// ... in y and x until the larger side is at most `coarsest`; z too while its voxels
+    /// stay no longer than y-x's when `z_too`. `base` is the last stored level (cast to
+    /// the texels), `pieces` its pieces as stored with their corners (one piece at (0, 0)
+    /// for a single image), placed by y-x pixel `v` and corner `t` (x, y) and `refm` (over
+    /// `n` axes); `name` names them. A mean's level sits at its windows' centres, a
+    /// stride's at the first pixel of each.
+    #[allow(clippy::too_many_arguments)]
+    fn made_levels(
+        how: Downsample,
+        base: &SourceRef,
+        pieces: &[(SourceRef, [u64; 2])],
+        texel: Texel,
+        (v, t): ((f64, f64), (f64, f64)),
+        refm: &microgate::transforms::Matrix,
+        (n, z_axis, z_too): (usize, Option<usize>, bool),
+        coarsest: u64,
+        name: &str,
+    ) -> Result<Vec<Level>, ViewerError> {
+        let (y, x) = (n - 2, n - 1);
+        let mut out = Vec::new();
+        if how == Downsample::Off {
+            return Ok(out);
+        }
+        let shape = base.shape().to_vec();
+        let lead = shape[..y].to_vec();
+        let size = [shape[y], shape[x]];
+        let extent = |a: &SourceRef| a.shape()[y].max(a.shape()[x]);
+        let mut current = extent(base);
+        let (mut f, mut fz) = (2u64, 1u64);
+        while current > coarsest && f <= 1 << 16 {
+            if let (true, Some(z)) = (z_too, z_axis) {
+                // z thinned too while its voxels stay no longer than y-x's
+                let (dz, dxy) = (refm.get(z, z).abs(), v.0.abs().min(v.1.abs()));
+                if shape[z].div_ceil(fz * 2) > 1
+                    && dz * (fz * 2) as f64 <= dxy * f as f64 * 1.000_001
+                {
+                    fz *= 2;
+                }
+            }
+            let (array, centred): (SourceRef, bool) = match how {
+                Downsample::Mean => {
+                    let mut factors = vec![1u64; n];
+                    factors[y] = f;
+                    factors[x] = f;
+                    if let Some(z) = z_axis {
+                        factors[z] = fz;
+                    }
+                    (
+                        Arc::new(Mean::new(base.clone(), &factors).map_err(err)?),
+                        true,
+                    )
+                }
+                _ => (
+                    crate::mosaic::strided(pieces, &lead, size, (z_axis, fz), f, texel.dtype())
+                        .map_err(err)?,
+                    false,
+                ),
+            };
+            current = extent(&array);
+            let k = f as f64;
+            // a mean's window centre: half a level pixel less half a stored pixel on
+            let (s, sz) = if centred {
+                ((k - 1.0) / 2.0, (fz as f64 - 1.0) / 2.0)
+            } else {
+                (0.0, 0.0)
+            };
+            let what = match (how, fz > 1) {
+                (Downsample::Mean, false) => format!("{name} / {f} (mean)"),
+                (Downsample::Mean, true) => format!("{name} / {f} (z / {fz}, mean)"),
+                (_, false) => format!("{name} / {f} (stride)"),
+                (_, true) => format!("{name} / {f} (z / {fz}, stride)"),
+            };
+            out.push(Self::axis_level(
+                what,
+                array,
+                (v.0 * k, v.1 * k),
+                (t.0 + s * v.0, t.1 + s * v.1),
+                refm,
+                n,
+                (z_axis, fz as f64, sz),
+            )?);
+            f *= 2;
+        }
+        Ok(out)
+    }
+
+    /// The overview of an image whose last stored level is `base` (see [`Overview`]):
+    /// how its levels are made under `chosen` (a label image: never by mean).
+    fn overview_of(
+        chosen: Option<Downsample>,
+        base: &SourceRef,
+        n: usize,
+        coarsest: u64,
+        label: bool,
+    ) -> Overview {
+        let needed = base.shape()[n - 2].max(base.shape()[n - 1]) > coarsest;
+        let mut how = chosen.unwrap_or(if needed {
+            Downsample::Stride
+        } else {
+            Downsample::Off
+        });
+        if label && how == Downsample::Mean {
+            how = Downsample::Stride;
+        }
+        Overview {
+            chosen,
+            how,
+            needed,
+            made: 0,
+        }
+    }
+
     /// A level placed by y-x pixel `v` (x, y) and corner `t` (x, y); its other axes as
-    /// matrix `refm` (over `n` axes) places them.
+    /// matrix `refm` (over `n` axes) places them, z thinned by `fz` with its first voxel
+    /// moved on by `sz` of `refm`'s voxels (a mean's window centre: (fz - 1) / 2).
     fn axis_level(
         name: String,
         array: SourceRef,
@@ -983,11 +1503,20 @@ impl Source {
         t: (f64, f64),
         refm: &microgate::transforms::Matrix,
         n: usize,
-        z_axis: Option<usize>,
+        (z_axis, fz, sz): (Option<usize>, f64, f64),
     ) -> Result<Level, ViewerError> {
         let (y, x) = (n - 2, n - 1);
         let (vx, vy) = v;
         let (tx, ty) = t;
+        // z (and the other leading axes) from `refm`, z thinned by `fz`
+        let lead_of = |a: usize| {
+            let (s, t) = (refm.get(a, a), refm.get(a, n));
+            if Some(a) == z_axis {
+                (s * fz, t + sz * s)
+            } else {
+                (s, t)
+            }
+        };
         let shape = array.shape().to_vec();
         let to_world = Affine2 {
             m: [[vx, 0.0, tx], [0.0, vy, ty]],
@@ -1001,7 +1530,7 @@ impl Source {
                 m: [
                     [vx, 0.0, 0.0, tx],
                     [0.0, vy, 0.0, ty],
-                    [0.0, 0.0, refm.get(z, z), refm.get(z, n)],
+                    [0.0, 0.0, lead_of(z).0, lead_of(z).1],
                 ],
             },
         };
@@ -1012,7 +1541,7 @@ impl Source {
             .map(|a| match a {
                 _ if a == x => (vx, tx),
                 _ if a == y => (vy, ty),
-                _ => (refm.get(a, a), refm.get(a, n)),
+                _ => lead_of(a),
             })
             .collect();
         Ok(Level {
@@ -1039,6 +1568,7 @@ impl Source {
     fn open_group(
         location: Location,
         members: Vec<(String, String)>,
+        chosen: Option<Downsample>,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
         let scene = Scene::read(&location);
@@ -1059,16 +1589,18 @@ impl Source {
         let (kept, more) = compatible(ok);
         skipped.extend(more);
         let kept: Vec<Member> = kept.into_iter().map(|(_, m)| m).collect();
-        Self::from_members(kept, skipped, Some(location))
+        Self::from_members(kept, skipped, Some(location), chosen)
     }
 
     /// Members that fit together (see `mosaic.rs`) as one image, each at its position on
-    /// one pixel grid, with coarser levels by dyna's Mean while the coarsest stored one is
-    /// larger than 2048 pixels; `skipped` names the images left out.
+    /// one pixel grid, with levels made online (see [`Downsample`], `chosen`) while the
+    /// coarsest stored one is larger than 2048 pixels (a volume: 256); `skipped` names the
+    /// images left out.
     fn from_members(
         kept: Vec<Member>,
         skipped: Vec<String>,
         location: Option<Location>,
+        chosen: Option<Downsample>,
     ) -> Result<Self, ViewerError> {
         let Some(first) = kept.first() else {
             return Err(err(format!(
@@ -1081,7 +1613,7 @@ impl Source {
             return Err(err("a plane needs at least two axes"));
         }
         let axes: Vec<String> = first.axes.clone();
-        let (y, x) = (n - 2, n - 1);
+        let y = n - 2;
         let (channel_axis, z_axis) = first.roles;
         let dtype = first.arrays[0].dtype();
         let (texel, _) = Texel::of(dtype)?;
@@ -1108,7 +1640,12 @@ impl Source {
                 .map(|(i, at)| (cast[*i][l].clone(), *at))
                 .collect();
             let array = mosaic_array(MosaicArray::new(pieces, lead, lay.size, texel.dtype()));
-            last = Some((array.clone(), lay.pixel, lay.origin));
+            let stored: Vec<(SourceRef, [u64; 2])> = lay
+                .pieces
+                .iter()
+                .map(|(i, at)| (kept[*i].arrays[l].clone(), *at))
+                .collect();
+            last = Some((array.clone(), stored, lay.pixel, lay.origin));
             levels.push(Self::axis_level(
                 first.paths[l].clone(),
                 array,
@@ -1116,31 +1653,31 @@ impl Source {
                 lay.origin,
                 &kept[0].matrices[l],
                 n,
-                z_axis,
+                (z_axis, 1.0, 0.0),
             )?);
         }
-        if let Some((base, v, t)) = last {
-            let mut f = 2u64;
-            let extent = |a: &SourceRef| a.shape()[y].max(a.shape()[x]);
-            let mut current = extent(&base);
-            while current > 2048 && f <= 1 << 16 {
-                let mut factors = vec![1u64; n];
-                factors[y] = f;
-                factors[x] = f;
-                let m: SourceRef = Arc::new(Mean::new(base.clone(), &factors).map_err(err)?);
-                current = extent(&m);
-                let k = f as f64;
-                levels.push(Self::axis_level(
-                    format!("{} / {f}", first.paths[nl - 1]),
-                    m,
-                    (v.0 * k, v.1 * k),
-                    (t.0 + (k - 1.0) / 2.0 * v.0, t.1 + (k - 1.0) / 2.0 * v.1),
-                    &kept[0].matrices[nl - 1],
-                    n,
-                    z_axis,
-                )?);
-                f *= 2;
-            }
+        let mut overview = Overview::default();
+        if let Some((base, stored, v, t)) = last {
+            // a volume is drawn from bricks zoomed out too: levels until it is small
+            let coarsest = if z_axis.is_some() {
+                VOLUME_COARSEST
+            } else {
+                PLANE_COARSEST
+            };
+            overview = Self::overview_of(chosen, &base, n, coarsest, false);
+            let made = Self::made_levels(
+                overview.how,
+                &base,
+                &stored,
+                texel,
+                (v, t),
+                &kept[0].matrices[nl - 1],
+                (n, z_axis, true),
+                coarsest,
+                &first.paths[nl - 1],
+            )?;
+            overview.made = made.len();
+            levels.extend(made);
         }
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
@@ -1151,6 +1688,9 @@ impl Source {
         Ok(Self {
             part: None,
             part_name: None,
+            units: first.units.clone(),
+            overview,
+            file: None,
             label: false,
             signed: false,
             aligned: None,
@@ -1178,6 +1718,7 @@ impl Source {
         location: Location,
         info: PlateInfo,
         field: usize,
+        choices: Choices,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
         let all = field == ALL_FIELDS;
@@ -1232,6 +1773,22 @@ impl Source {
                 Err(e) => skipped.push(format!("{} field {}: {e}", w.name, w.fields[k])),
             }
         }
+        Self::plate_from(info, ok, skipped, field, choices, Some(location))
+    }
+
+    /// A plate as one image (see [`Source::open_plate`]) from its fields `ok` (each with
+    /// its well's index in `info.wells`); `skipped` names the fields left out. `packed`:
+    /// the rows and columns that hold no well are left out of the grid, so the wells
+    /// that hold images sit side by side.
+    fn plate_from(
+        info: PlateInfo,
+        ok: Vec<(usize, Member)>,
+        mut skipped: Vec<String>,
+        field: usize,
+        choices: Choices,
+        location: Option<Location>,
+    ) -> Result<Self, ViewerError> {
+        let packed = choices.packed;
         let (kept, more) = compatible(ok);
         skipped.extend(more);
         let Some((_, first)) = kept.first() else {
@@ -1242,6 +1799,7 @@ impl Source {
         };
         let omero_ref = first.omero.clone();
         let version = first.version.clone();
+        let units = first.units.clone();
         let paths = first.paths.clone();
         let dtype = first.arrays[0].dtype();
         let n = first.axes.len();
@@ -1249,7 +1807,7 @@ impl Source {
             return Err(err("a plane needs at least two axes"));
         }
         let axes: Vec<String> = first.axes.clone();
-        let (y, x) = (n - 2, n - 1);
+        let y = n - 2;
         let (channel_axis, z_axis) = first.roles;
         let (texel, _) = Texel::of(dtype)?;
         let nl = kept
@@ -1279,7 +1837,7 @@ impl Source {
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<_, _>>()?;
-        let (rows, columns) = info.grid();
+        let (cells, (rows, columns)) = info.cells(&by_well, packed);
         // per level and well: the fields' layout in the well's cell (see `mosaic.rs`)
         let mut lays: Vec<Vec<Option<crate::mosaic::LevelLayout>>> = Vec::new();
         for l in 0..nl {
@@ -1318,6 +1876,7 @@ impl Source {
         // each level: ONE mosaic of every field, at its cell's corner plus its place in
         // the cell (views must not nest: a destination's offset is replaced, not added)
         let mut levels = Vec::new();
+        let mut stored: Vec<(SourceRef, [u64; 2])> = Vec::new();
         for l in 0..nl {
             let (sx, sy) = reference_lay(l).pixel;
             if !(sx > 0.0 && sy > 0.0 && sx0 > 0.0 && sy0 > 0.0) {
@@ -1332,10 +1891,13 @@ impl Source {
                 let Some(lay) = lay else {
                     continue;
                 };
-                let w = &info.wells[wi];
-                let (cy, cx) = (w.row as u64 * py, w.column as u64 * px);
+                let [r, c] = cells[wi];
+                let (cy, cx) = (r as u64 * py, c as u64 * px);
                 for (i, at) in &lay.pieces {
                     pieces.push((casts[wi][*i][l].clone(), [cy + at[0], cx + at[1]]));
+                    if l == nl - 1 {
+                        stored.push((by_well[wi][*i].arrays[l].clone(), [cy + at[0], cx + at[1]]));
+                    }
                 }
             }
             let lead: Vec<u64> = by_well[reference][0].arrays[l].shape()[..y].to_vec();
@@ -1357,14 +1919,14 @@ impl Source {
                 reference_lay(l).origin,
                 &refm[l],
                 n,
-                z_axis,
+                (z_axis, 1.0, 0.0),
             )?);
         }
         drop(by_well);
-        // coarser levels than the fields have: the last level averaged by 2, 4, ... until
-        // the whole plate fits about 2048 pixels (a plate of few levels otherwise needs
-        // thousands of tiles zoomed out). An average reads into a buffer of its own, so it
-        // may sit on the mosaic.
+        // coarser levels than the fields have, made online (see `Downsample`) until the
+        // whole plate fits about 2048 pixels (a plate of few levels otherwise needs
+        // thousands of tiles zoomed out); a level reads into a buffer of its own, so it
+        // may sit on the mosaic
         let base = levels[nl - 1].array.clone();
         let (v, t) = {
             let lv = &levels[nl - 1];
@@ -1373,27 +1935,20 @@ impl Source {
                 (lv.to_world.m[0][2], lv.to_world.m[1][2]),
             )
         };
-        let extent = |a: &SourceRef| a.shape()[y].max(a.shape()[x]);
-        let mut current = extent(&base);
-        let mut f = 2u64;
-        while current > 2048 && f <= 1 << 16 {
-            let mut factors = vec![1u64; n];
-            factors[y] = f;
-            factors[x] = f;
-            let m: SourceRef = Arc::new(Mean::new(base.clone(), &factors).map_err(err)?);
-            current = extent(&m);
-            let k = f as f64;
-            levels.push(Self::axis_level(
-                format!("{} / {f}", paths[nl - 1]),
-                m,
-                (v.0 * k, v.1 * k),
-                (t.0 + (k - 1.0) / 2.0 * v.0, t.1 + (k - 1.0) / 2.0 * v.1),
-                &refm[nl - 1],
-                n,
-                z_axis,
-            )?);
-            f *= 2;
-        }
+        let mut overview = Self::overview_of(choices.downsample, &base, n, PLANE_COARSEST, false);
+        let made = Self::made_levels(
+            overview.how,
+            &base,
+            &stored,
+            texel,
+            (v, t),
+            &refm[nl - 1],
+            (n, z_axis, false),
+            PLANE_COARSEST,
+            &paths[nl - 1],
+        )?;
+        overview.made = made.len();
+        levels.extend(made);
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
         let omero = omero_ref.as_ref();
@@ -1402,9 +1957,12 @@ impl Source {
         Ok(Self {
             part: None,
             part_name: None,
+            units,
+            overview,
+            file: None,
             label: false,
             signed: false,
-            location: Some(location),
+            location,
             aligned: None,
             z_axis,
             axes,
@@ -1423,6 +1981,8 @@ impl Source {
                 cell: cell0,
                 skipped,
                 fields: placed,
+                cells,
+                packed,
             }),
             members: None,
         })

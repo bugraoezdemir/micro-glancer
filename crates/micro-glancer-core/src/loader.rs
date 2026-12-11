@@ -26,6 +26,10 @@ pub struct Request {
     /// Put the tile together from whole decode units of this shape (the view's units fit
     /// the block budget), else from its block in its own plane.
     pub unit: Option<Vec<u64>>,
+    /// The channel axis and the span of the channels shown (`lo .. hi`): a tile of an
+    /// array without a storage grid is read with its block over these channels (see
+    /// [`crate::blocks`]).
+    pub channels: Option<(usize, u64, u64)>,
 }
 
 impl Request {
@@ -117,7 +121,7 @@ fn work(shared: Arc<Shared>, tx: Sender<Loaded>, notify: Wakeup, slow: std::time
                 .read_units(r.gen, &r.array, &r.start, &r.stop, unit),
             _ => shared
                 .blocks
-                .read(r.gen, &r.array, &r.start, &r.stop, r.spatial()),
+                .read(r.gen, &r.array, &r.start, &r.stop, r.spatial(), r.channels),
         }));
         let mut data = read.unwrap_or_else(|p| {
             let why = p
