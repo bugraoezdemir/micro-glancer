@@ -75,6 +75,21 @@
   micro-reader's reader crate as one set (one dyna-zarr), instead of pinning
   ome-zarr-pyramid and dyna-zarr itself. OME-Zarr reads are unchanged; opening the
   microscopes' own formats follows.
+- **OME-Zarr metadata is read by ome-zarr-pyramid's crate** (Workplan DR9, first step of
+  MR70): where a store sits (a folder, or a place in a .zip / .ozx), plates and wells,
+  label images, bioformats2raw series, omero channels, NGFF 0.6 scenes (where an image
+  sits among its neighbours), arrays' decode units and the navigation tree (`tree`). The
+  viewer keeps only how it shows them (plate and mosaic layouts, default colours).
+  A member of a well, a collection, a plate or a file (its axes, levels with their
+  matrices, channels, units) is now made from microgate's model of an image (decision
+  MG-3 = b), the same for OME-Zarr and the microscopes' own formats, and so is one
+  OME-Zarr image opened on its own; plates (an NGFF plate's or a file's wells and
+  fields, split by acquisition as before) and groups of images come from microgate's
+  model of a plate and of a group. What opens and how it looks is unchanged: on 16
+  OME-Zarr stores (NGFF 0.4, 0.5 and 0.6 images, plates, a well, a field, label images,
+  two .ozx zips) and 14 files (CZI, LIF, ND2, VSI, OIR, DICOM, OME-TIFF, and plates from
+  CV7000, an OME companion, InCell, MetaXpress, ScanR and Flex) the layers, the trees and
+  the frames drawn are identical.
 - **One dataset at a time**: several files dropped or named on the command line open
   only when one of them reads the others (an OME companion's TIFFs, a Leica XLEF's
   XLIFs); several datasets are refused with a message naming them. "Add layer" still
@@ -91,6 +106,13 @@
 - The wheels now also contain micro-reader's decoders: libjpeg-turbo (built with CMake,
   its x86 SIMD with NASM), jxrlib, OpenJPEG and libdeflate, listed with their licences in
   `THIRD_PARTY_LICENSES.txt`.
+
+### Fixed
+- **Opening a plate after a DICOM no longer hangs** (Workplan MG7): an InCell or
+  MetaXpress plate opened after a DICOM left tiles pending for ever. microgate's budget
+  kept micro-reader's decoding at its 64 MB floor after the DICOM's 1 MB read units, and
+  micro-reader's reads waited for room they already held. microgate is pinned at
+  19b4266 (its own model and the budget fix, on micro-reader 0.7.2 and ozp e49ebc4).
 
 ## 0.0.2 (2026-11-26)
 

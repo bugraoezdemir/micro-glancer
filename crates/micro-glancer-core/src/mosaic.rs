@@ -2,8 +2,8 @@
 //! collection (a mosaic's tiles, an acquisition's views or positions), the fields inside
 //! each cell of a plate.
 //!
-//! Every member is opened with its levels' matrices and its placement (see
-//! `placement.rs`), so a member's level `l` maps its pixels into the shared system. At
+//! Every member is opened with its levels' matrices and its placement (ozp's
+//! `placement`), so a member's level `l` maps its pixels into the shared system. At
 //! each level the members are put on one pixel grid: the grid's pixel is the first
 //! member's, its corner the smallest member corner, and each member lands at its
 //! position rounded to the nearest pixel of that level (half a pixel at most off; the
@@ -21,10 +21,11 @@ use std::sync::Arc;
 
 use microgate::arrays::pool::{piece_plan, pieces};
 use microgate::arrays::{region, DType, Out, ReadError, Source, SourceRef};
-use microgate::ozp::{Image, Location};
+use microgate::model;
+use microgate::ozp::{Location, Omero};
 use microgate::transforms::Matrix;
 
-use crate::placement::{placement, Scene};
+use microgate::ozp::Scene;
 
 /// Images placed on one pixel grid: (array, its corner (y, x) on the grid), the later
 /// shown where they overlap.
@@ -237,8 +238,9 @@ impl Source for MosaicArray {
 /// One member opened: its name, its path below the group (or within its file), what
 /// the viewer needs of its image (axes, axis roles, level paths, omero, version), its
 /// levels' arrays and each level's matrix with its placement (index to the shared
-/// system). An OME-Zarr image ([`open_member`]) and an image of a file read through
-/// microgate (`source.rs`) are members alike.
+/// system). Made from microgate's model of an image (decision MG-3 = b), so an OME-Zarr
+/// image ([`open_member`]) and an image of a file read through microgate (`source.rs`)
+/// are members alike.
 pub struct Member {
     pub name: String,
     pub rel: String,
@@ -247,12 +249,36 @@ pub struct Member {
     pub roles: (Option<usize>, Option<usize>),
     /// each level's path (its name in the layer list)
     pub paths: Vec<String>,
-    pub omero: Option<serde_json::Value>,
+    pub omero: Omero,
     pub version: String,
     /// per axis, its unit (see `Source::units`)
     pub units: Vec<Option<String>>,
     pub arrays: Vec<SourceRef>,
     pub matrices: Vec<Matrix>,
+}
+
+impl Member {
+    /// The member microgate's model `image` describes.
+    pub fn from_image(image: model::Image) -> Member {
+        let roles = crate::source::axis_roles(&image.axes, image.shape());
+        let (paths, (arrays, matrices)) = image
+            .levels
+            .into_iter()
+            .map(|l| (l.path, (l.array, l.matrix)))
+            .unzip();
+        Member {
+            name: image.name,
+            rel: image.rel,
+            roles,
+            axes: image.axes.iter().map(|a| a.name.clone()).collect(),
+            units: image.axes.iter().map(|a| a.unit.clone()).collect(),
+            paths,
+            omero: image.omero,
+            version: image.version,
+            arrays,
+            matrices,
+        }
+    }
 }
 
 /// The member at `rel` below the group at `group` (whose scene, if it has one, is
@@ -263,45 +289,9 @@ pub fn open_member(
     rel: &str,
     name: &str,
 ) -> Result<Member, String> {
-    let loc = group.child(rel);
-    let image = Image::at(loc.clone()).map_err(|e| e.to_string())?;
-    let ms = image
-        .multiscales
-        .first()
-        .ok_or_else(|| "no multiscale".to_string())?;
-    let axes: Vec<String> = ms.axes.iter().map(|a| a.name.clone()).collect();
-    // the group's own scene first (one read for all its members), else the image's
-    let place = match (scene, ms.system.as_deref()) {
-        (Some(s), Some(system)) => s
-            .placement(rel, system, &axes, None)
-            .or_else(|| placement(&loc, &image)),
-        (_, Some(_)) => placement(&loc, &image),
-        _ => None,
-    };
-    let mut arrays = Vec::new();
-    let mut matrices = Vec::new();
-    for (l, lv) in ms.levels.iter().enumerate() {
-        arrays.push(Arc::new(image.level_array(0, l).map_err(|e| e.to_string())?) as SourceRef);
-        matrices.push(match &place {
-            Some(p) => p.matmul(&lv.matrix).map_err(|e| e.to_string())?,
-            None => lv.matrix.clone(),
-        });
-    }
-    if arrays.is_empty() {
-        return Err("no levels".into());
-    }
-    Ok(Member {
-        name: name.to_string(),
-        rel: rel.to_string(),
-        axes,
-        roles: crate::source::axis_roles(ms, arrays[0].shape()),
-        paths: ms.levels.iter().map(|lv| lv.path.clone()).collect(),
-        omero: image.omero.clone(),
-        version: image.version.clone(),
-        units: ms.axes.iter().map(|a| a.unit.clone()).collect(),
-        arrays,
-        matrices,
-    })
+    model::Image::from_zarr(group, rel, name, scene)
+        .map(Member::from_image)
+        .map_err(|e| e.to_string())
 }
 
 /// How members are put together: each member's offset in level-0 world units (x, y)
