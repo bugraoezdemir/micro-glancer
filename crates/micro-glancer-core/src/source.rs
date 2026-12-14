@@ -26,18 +26,17 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use microgate::arrays::{read, Cast, DType, Mean, Source as _, SourceRef};
-use microgate::ozp::{Image, Location};
+use microgate::arrays::{read, Cast, DType, Mean, SourceRef};
+use microgate::model;
+use microgate::ozp::{Axis, Location, Omero, Scene};
 use microgate::transforms::Matrix;
 use serde_json::Value;
 
 use crate::geom::Affine3;
 use crate::mosaic::{
-    arrange, compatible, layout, mosaic_array, open_member, Arrangement, Member, MosaicArray,
-    Placed,
+    arrange, compatible, layout, mosaic_array, Arrangement, Member, MosaicArray, Placed,
 };
-use crate::placement::{placement, Scene};
-use crate::plate::{par_map, PlateInfo, PlateLayout, WellInfo};
+use crate::plate::{par_map, PlateInfo, PlateLayout};
 use crate::ViewerError;
 
 fn err(e: impl std::fmt::Display) -> ViewerError {
@@ -369,36 +368,6 @@ impl Level {
     }
 }
 
-/// The decode unit of the Zarr array at `location` with `n` axes (see [`Level::unit`]):
-/// the inner chunk of a sharding codec, else the chunk grid (v3) or `chunks` (v2).
-fn decode_unit(location: &Location, n: usize) -> Option<Vec<u64>> {
-    let Location::Folder(path) = location else {
-        return None;
-    };
-    let as_shape = |v: &serde_json::Value| -> Option<Vec<u64>> {
-        let s: Vec<u64> = v.as_array()?.iter().filter_map(|x| x.as_u64()).collect();
-        (s.len() == n && !s.contains(&0)).then_some(s)
-    };
-    if let Ok(text) = std::fs::read(path.join("zarr.json")) {
-        let doc: serde_json::Value = serde_json::from_slice(&text).ok()?;
-        if let Some(codecs) = doc.get("codecs").and_then(|c| c.as_array()) {
-            for c in codecs {
-                if c.get("name").and_then(|n| n.as_str()) == Some("sharding_indexed") {
-                    return as_shape(c.get("configuration")?.get("chunk_shape")?);
-                }
-            }
-        }
-        return as_shape(
-            doc.get("chunk_grid")?
-                .get("configuration")?
-                .get("chunk_shape")?,
-        );
-    }
-    let text = std::fs::read(path.join(".zarray")).ok()?;
-    let doc: serde_json::Value = serde_json::from_slice(&text).ok()?;
-    as_shape(doc.get("chunks")?)
-}
-
 /// A channel as the image describes it (omero), or as defaults give it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelInfo {
@@ -573,236 +542,13 @@ pub struct Overview {
 /// [`Source::open_field`]'s field for every field of each well.
 pub const ALL_FIELDS: usize = usize::MAX;
 
-/// The images of the group at `loc` that open together: a well's fields, a
-/// bioformats2raw collection's series ("0", "1", ...), as (path, name); None for any
-/// other node.
-fn group_members(loc: &Location) -> Option<Vec<(String, String)>> {
-    let attrs = loc.attributes().ok()?;
-    let ome = |k: &str| {
-        attrs
-            .get("ome")
-            .and_then(|o| o.get(k))
-            .or_else(|| attrs.get(k))
-    };
-    if ome("multiscales").is_some() {
-        return None;
-    }
-    if let Some(well) = ome("well") {
-        let fields: Vec<(String, String)> = well
-            .get("images")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter_map(|i| i.get("path").and_then(Value::as_str))
-            .map(|p| (p.to_string(), format!("field {p}")))
-            .collect();
-        return (!fields.is_empty()).then_some(fields);
-    }
-    if ome("bioformats2raw.layout").is_some() {
-        let mut series = Vec::new();
-        for k in 0..100_000usize {
-            let rel = k.to_string();
-            let found = loc.child(&rel).attributes().ok().is_some_and(|a| {
-                a.get("ome")
-                    .and_then(|o| o.get("multiscales"))
-                    .or_else(|| a.get("multiscales"))
-                    .is_some()
-            });
-            if !found {
-                break;
-            }
-            series.push((rel, format!("series {k}")));
-        }
-        return (!series.is_empty()).then_some(series);
-    }
-    None
-}
-
-/// The location of `path`: a folder, or a place inside a zip file (`.zip`, `.ozx`) on
-/// the path (`plate.ozx/labels/cells`: the zip and "labels/cells").
 /// Image `i` of `file` as a member (see `mosaic.rs`): its levels as microgate's sources,
 /// each level's matrix from the file's pixel sizes and position (see
 /// [`Source::open_file`]), its channels' names and colours in omero's form.
 fn file_member(file: &Arc<microgate::File>, i: usize) -> Result<Member, String> {
-    let info = &file.images()[i];
-    if let Some(why) = &info.unreadable {
-        return Err(format!(
-            "{}: cannot be read yet ({}): {why}",
-            info.name,
-            file.format()
-        ));
-    }
-    let md = file
-        .metadata(i)
-        .map_err(|e| format!("{}: {e}", info.name))?;
-    let axes: Vec<String> = info.axes.chars().map(|a| a.to_string()).collect();
-    let n = axes.len();
-    if n < 2 {
-        return Err(format!("{}: a plane needs at least two axes", info.name));
-    }
-    let channel_axis = info.axes.find('c');
-    // z is the volume's axis when it sits right before y, as in an OME-Zarr image, and
-    // holds more than one plane (one plane is drawn as 2-D)
-    let z_axis = info
-        .axes
-        .find('z')
-        .filter(|&z| z + 3 == n && info.levels[0].shape[z] > 1);
-    let value = |list: &[(char, microgate::reader::Quantity)], a: char| {
-        list.iter().find(|(k, _)| *k == a).map(|(_, q)| q.value)
-    };
-    let scale0: Vec<f64> = info
-        .axes
-        .chars()
-        .map(|a| {
-            value(&md.pixel_sizes, a)
-                .filter(|v| *v > 0.0)
-                .unwrap_or(1.0)
-        })
-        .collect();
-    let position: Vec<f64> = info
-        .axes
-        .chars()
-        .map(|a| value(&md.position, a).unwrap_or(0.0))
-        .collect();
-    let units: Vec<Option<String>> = info
-        .axes
-        .chars()
-        .map(|a| {
-            md.pixel_sizes
-                .iter()
-                .find(|(k, q)| *k == a && q.value > 0.0)
-                .map(|(_, q)| q.unit.to_string())
-        })
-        .collect();
-    let shape0 = &info.levels[0].shape;
-    let mut arrays = Vec::new();
-    let mut matrices = Vec::new();
-    for (l, lv) in info.levels.iter().enumerate() {
-        let source = microgate::ImageSource::new(file.clone(), i, l)
-            .map_err(|e| format!("{}: {e}", info.name))?;
-        arrays.push(Arc::new(source) as SourceRef);
-        let rows: Vec<Vec<f64>> = (0..n)
-            .map(|a| {
-                let ratio = shape0[a] as f64 / lv.shape[a].max(1) as f64;
-                let s = scale0[a] * ratio;
-                let mut row = vec![0.0; n + 1];
-                row[a] = s;
-                row[n] = position[a] + (s - scale0[a]) / 2.0;
-                row
-            })
-            .collect();
-        matrices.push(Matrix::from_rows(&rows).map_err(|e| e.to_string())?);
-    }
-    if arrays.is_empty() {
-        return Err(format!("{}: no levels", info.name));
-    }
-    let listed: Vec<Value> = md
-        .channels
-        .iter()
-        .map(|c| {
-            let mut o = serde_json::Map::new();
-            if let Some(name) = &c.name {
-                o.insert("label".into(), Value::String(name.clone()));
-            }
-            if let Some(color) = &c.color {
-                o.insert("color".into(), Value::String(color.clone()));
-            }
-            Value::Object(o)
-        })
-        .collect();
-    Ok(Member {
-        name: info.name.clone(),
-        rel: i.to_string(),
-        axes,
-        roles: (channel_axis, z_axis),
-        paths: (0..info.levels.len()).map(|l| l.to_string()).collect(),
-        omero: Some(serde_json::json!({ "channels": listed })),
-        version: format!("{} (micro-reader)", file.format()),
-        units,
-        arrays,
-        matrices,
-    })
-}
-
-/// A plate's fields: each with its well's index in the plate's wells.
-type WellFields = Vec<(usize, Member)>;
-
-/// Image `i`'s index value `key` ("plate", "well", "field", ...), if it has one.
-fn index_value(file: &microgate::File, i: usize, key: &str) -> Option<i64> {
-    file.images()[i]
-        .index
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|&(_, v)| v)
-}
-
-/// Plate `p` of `file` (acquisition `a` of it, when the plate is split by acquisition)
-/// as an NGFF plate opens (see `plate.rs`): its layout and wells, and the fields `images`
-/// (image index, member) of each well, with their well's index; only field `field` of
-/// each well unless [`ALL_FIELDS`]. A well lists every field it holds, shown or not. The
-/// plate's name ("plate" when it has none), with its acquisition.
-fn file_plate(
-    file: &microgate::File,
-    (p, a): (i64, Option<i64>),
-    images: Vec<(usize, Member)>,
-    field: usize,
-) -> Result<(PlateInfo, WellFields, String), ViewerError> {
-    let plate = usize::try_from(p)
-        .ok()
-        .and_then(|p| file.plates().get(p))
-        .ok_or_else(|| {
-            err(format!(
-                "plate {p}: the file describes {}",
-                file.plates().len()
-            ))
-        })?;
-    let mut wells: Vec<WellInfo> = plate
-        .wells
-        .iter()
-        .map(|w| WellInfo {
-            path: w.name.clone(),
-            name: w.name.clone(),
-            row: w.row,
-            column: w.column,
-            fields: Vec::new(),
-        })
-        .collect();
-    let mut ok = Vec::new();
-    for (i, mut m) in images {
-        let Some(wi) = index_value(file, i, "well")
-            .and_then(|w| usize::try_from(w).ok())
-            .filter(|&w| w < wells.len())
-        else {
-            continue;
-        };
-        let f = index_value(file, i, "field").unwrap_or(0);
-        m.rel = f.to_string();
-        wells[wi].fields.push(m.rel.clone());
-        if field == ALL_FIELDS || i64::try_from(field).is_ok_and(|k| k == f) {
-            ok.push((wi, m));
-        }
-    }
-    let base = if plate.name.is_empty() {
-        "plate".to_string()
-    } else {
-        format!("plate {}", plate.name)
-    };
-    let name = match a {
-        Some(a) => format!("{base} acquisition {a}"),
-        None => base,
-    };
-    let info = PlateInfo {
-        name: Some(plate.name.clone()).filter(|n| !n.is_empty()),
-        rows: plate.row_names.clone(),
-        columns: plate.column_names.clone(),
-        wells,
-    };
-    if ok.is_empty() {
-        return Err(err(format!(
-            "{name} has no field {field} in any well (at most {} fields)",
-            info.field_count()
-        )));
-    }
-    Ok((info, ok, name))
+    microgate::model::Image::from_file(file, i)
+        .map(Member::from_image)
+        .map_err(|e| e.to_string())
 }
 
 /// Whether `path` opens through microgate as one of the microscopes' own formats: not an
@@ -869,31 +615,6 @@ pub fn one_dataset(paths: &[PathBuf]) -> Result<PathBuf, ViewerError> {
     )))
 }
 
-pub(crate) fn locate(path: &Path) -> Location {
-    for a in path.ancestors() {
-        let zipped = a
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("ozx"));
-        if zipped && a.is_file() {
-            let inner = path
-                .strip_prefix(a)
-                .map(|r| {
-                    r.components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-                .unwrap_or_default();
-            return Location::Zip {
-                zip: a.to_path_buf(),
-                inner,
-            };
-        }
-    }
-    Location::Folder(path.to_path_buf())
-}
-
 /// Default colours for `n` channels without colours of their own.
 fn default_colors(n: usize) -> Vec<[f32; 3]> {
     const CYCLE: [[f32; 3]; 7] = [
@@ -912,105 +633,73 @@ fn default_colors(n: usize) -> Vec<[f32; 3]> {
     }
 }
 
-/// "RRGGBB" (omero's colour) as RGB in 0..1.
-fn hex_color(s: &str) -> Option<[f32; 3]> {
-    let s = s.trim_start_matches('#');
-    if s.len() < 6 {
-        return None;
-    }
-    let c = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
-    Some([
-        c(0)? as f32 / 255.0,
-        c(2)? as f32 / 255.0,
-        c(4)? as f32 / 255.0,
-    ])
-}
-
-fn channels_from(omero: Option<&Value>, n: usize) -> Vec<ChannelInfo> {
+/// The channels of an image with `n` of them, as its `omero` block (`omero`, as stored)
+/// describes them (ozp's [`Omero`]), defaults filling in what it leaves out.
+fn channels_from(omero: Option<&Omero>, n: usize) -> Vec<ChannelInfo> {
     let defaults = default_colors(n);
-    let listed = omero
-        .and_then(|o| o.get("channels"))
-        .and_then(Value::as_array);
-    let greyscale = omero
-        .and_then(|o| o.pointer("/rdefs/model"))
-        .and_then(Value::as_str)
-        == Some("greyscale");
+    let omero = omero.cloned().unwrap_or_default();
+    let grey = omero.greyscale() && n == 1;
     (0..n)
         .map(|i| {
-            let c = listed.and_then(|l| l.get(i));
-            let text = |k: &str| c.and_then(|c| c.get(k)).and_then(Value::as_str);
-            let num = |p: &str| c.and_then(|c| c.pointer(p)).and_then(Value::as_f64);
-            let window = match (num("/window/start"), num("/window/end")) {
-                (Some(a), Some(b)) if b > a => Some((a, b)),
-                _ => None,
-            };
-            let color = if greyscale && n == 1 {
+            let c = omero.channels.get(i).cloned().unwrap_or_default();
+            let color = if grey {
                 [1.0, 1.0, 1.0]
             } else {
-                text("color").and_then(hex_color).unwrap_or(defaults[i])
+                c.rgb()
+                    .map(|[r, g, b]| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0])
+                    .unwrap_or(defaults[i])
             };
             ChannelInfo {
-                label: text("label")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("channel {i}")),
+                label: c.label.unwrap_or_else(|| format!("channel {i}")),
                 color,
-                window,
-                active: c
-                    .and_then(|c| c.get("active"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                window: c.window.and_then(|w| w.shown()),
+                active: c.active.unwrap_or(true),
             }
         })
         .collect()
 }
 
-/// The channel axis and the z axis (see the module's notes) of axes `ms`, whose finest
+/// The channel axis and the z axis (see the module's notes) of `axes`, whose finest
 /// level has `shape0`: a z of one plane is no volume's z (the image is drawn as 2-D).
-pub(crate) fn axis_roles(
-    ms: &microgate::ozp::Multiscale,
-    shape0: &[u64],
-) -> (Option<usize>, Option<usize>) {
-    let n = ms.axes.len();
+pub(crate) fn axis_roles(axes: &[Axis], shape0: &[u64]) -> (Option<usize>, Option<usize>) {
+    let n = axes.len();
     let y = n - 2;
-    let channel_axis = ms.axes[..y]
+    let channel_axis = axes[..y]
         .iter()
         .position(|a| a.kind.as_deref() == Some("channel"))
-        .or_else(|| ms.axes[..y].iter().position(|a| a.name == "c"));
+        .or_else(|| axes[..y].iter().position(|a| a.name == "c"));
     let z_axis = (n >= 3)
         .then_some(n - 3)
         .filter(|&a| Some(a) != channel_axis)
-        .filter(|&a| ms.axes[a].kind.as_deref() == Some("space") || ms.axes[a].name == "z")
+        .filter(|&a| axes[a].kind.as_deref() == Some("space") || axes[a].name == "z")
         .filter(|&a| shape0.get(a).is_some_and(|&s| s > 1));
     (channel_axis, z_axis)
 }
 
 /// Where an image opens on its plane axes: omero's defaultZ / defaultT, else 0.
 fn default_position_of(
-    omero: Option<&Value>,
+    omero: Option<&Omero>,
     axes: &[String],
     plane_axes: &[usize],
     shape: &[u64],
 ) -> Vec<f64> {
+    let omero = omero.cloned().unwrap_or_default();
     plane_axes
         .iter()
         .map(|&a| {
-            let key = match axes[a].as_str() {
-                "z" => "/rdefs/defaultZ",
-                "t" => "/rdefs/defaultT",
+            let v = match axes[a].as_str() {
+                "z" => omero.default_z,
+                "t" => omero.default_t,
                 _ => return 0.0,
             };
-            let v = omero
-                .and_then(|o| o.pointer(key))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            v.clamp(0.0, (shape[a].max(1) - 1) as f64)
+            v.unwrap_or(0.0).clamp(0.0, (shape[a].max(1) - 1) as f64)
         })
         .collect()
 }
 
 impl Source {
     /// The image at `path`: a folder, or a zip file (`.zip`, `.ozx`) holding the image at
-    /// its root, placed among its neighbours (see `placement.rs`). A plate opens with
+    /// its root, placed among its neighbours (ozp's `placement`). A plate opens with
     /// every field of every well at its position; a well with its fields, a
     /// bioformats2raw collection with its series, each at its position (see `mosaic.rs`).
     pub fn open(path: &Path) -> Result<Self, ViewerError> {
@@ -1046,12 +735,12 @@ impl Source {
             // the file's first group (Opened opens every group as a layer)
             return Ok(Self::open_file(path, Some(0), field, choices, progress)?.remove(0));
         }
-        let location = locate(path);
-        if let Some(info) = PlateInfo::read(&location) {
-            return Self::open_plate(location, info, field, choices, progress);
+        let location = Location::of(path);
+        if let Some(plate) = model::Plate::read(&location) {
+            return Self::open_plate(plate, field, choices, progress);
         }
-        if let Some(members) = group_members(&location) {
-            return Self::open_group(location, members, choices.downsample, progress);
+        if let Some(group) = model::Group::read(&location) {
+            return Self::open_group(group, choices.downsample, progress);
         }
         progress.start(1);
         let opened = Self::open_image(location, choices.downsample);
@@ -1062,40 +751,27 @@ impl Source {
     /// One image (not a plate or a group), with levels made online after its stored ones
     /// where those stop above the overview size (see [`Downsample`], `chosen`).
     fn open_image(location: Location, chosen: Option<Downsample>) -> Result<Self, ViewerError> {
-        let image = Image::at(location.clone()).map_err(err)?;
-        let label = image.image_label.is_some();
+        // microgate's model of the image: its first multiscale, every level's array and
+        // matrix with its place among its neighbours (NGFF 0.6: its owner's scene; a
+        // label image: its image's), its omero block and its role
+        let image = model::Image::from_zarr(&location, "", "", None).map_err(|e| err(e.message))?;
+        let label = image.role == model::Role::Label;
         let mut signed = false;
-        let ms = image
-            .multiscales
-            .first()
-            .ok_or_else(|| err("the image has no multiscale"))?;
-        let n = ms.axes.len();
+        let n = image.axes.len();
         if n < 2 {
             return Err(err("a plane needs at least two axes"));
         }
-        let axes: Vec<String> = ms.axes.iter().map(|a| a.name.clone()).collect();
+        let axes = image.axis_names();
         let y = n - 2;
-        let shape0 = image.level_array(0, 0).map_err(err)?.shape().to_vec();
-        let (channel_axis, z_axis) = axis_roles(ms, &shape0);
-        // its place among its neighbours (NGFF 0.6: its owner's scene; a label image: its
-        // image's), applied after every level's matrix
-        let place = placement(&location, &image);
+        let (channel_axis, z_axis) = axis_roles(&image.axes, image.shape());
         let mut levels = Vec::new();
         let mut texel = None;
         let mut dtype_name = String::new();
         let mut last = None;
-        for (l, lv) in ms.levels.iter().enumerate() {
-            let zarr = image.level_array(0, l).map_err(err)?;
-            let shape = zarr.shape().to_vec();
-            if shape.len() != n {
-                return Err(err(format!(
-                    "level {:?}: {} axes in the array, {n} in the metadata",
-                    lv.path,
-                    shape.len()
-                )));
-            }
-            let dtype = zarr.dtype();
-            let source: SourceRef = Arc::new(zarr);
+        for lv in &image.levels {
+            let source = lv.array.clone();
+            let shape = source.shape().to_vec();
+            let dtype = source.dtype();
             let cast = match texel {
                 None if label => {
                     dtype_name = dtype.name().to_string();
@@ -1122,21 +798,17 @@ impl Source {
                 Some(to) => Arc::new(Cast::new(source.clone(), to).map_err(err)?),
                 None => source.clone(),
             };
-            let placed;
-            let m = match &place {
-                Some(p) => {
-                    placed = p.matmul(&lv.matrix).map_err(err)?;
-                    &placed
-                }
-                None => &lv.matrix,
+            // folders only: a zip's or a mosaic's tiles are read from blocks in their plane
+            let unit = match &location {
+                Location::Folder(_) => lv.unit.clone(),
+                Location::Zip { .. } => None,
             };
-            let unit = decode_unit(&location.child(&lv.path), n);
-            last = Some((source, m.clone(), lv.path.clone()));
+            last = Some((source, lv.matrix.clone(), lv.path.clone()));
             levels.push(Level::placed(
                 lv.path.clone(),
                 shape,
                 array,
-                m,
+                &lv.matrix,
                 z_axis,
                 unit,
             )?);
@@ -1176,29 +848,29 @@ impl Source {
         }
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
-        let omero = image.omero.as_ref();
-        let channels = channels_from(omero, nc);
-        let default_position = default_position_of(omero, &axes, &plane_axes, &levels[0].shape);
+        let channels = channels_from(Some(&image.omero), nc);
+        let default_position =
+            default_position_of(Some(&image.omero), &axes, &plane_axes, &levels[0].shape);
         let name = |v: &Option<Value>| {
             v.as_ref()
                 .and_then(|v| v.get("name"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        let aligned = ms
+        let aligned = image
             .edges
             .iter()
             .find(|e| {
                 name(&e.output).as_deref() == Some(crate::ALIGNED)
-                    && ms.system.is_some()
-                    && name(&e.input) == ms.system
+                    && image.system.is_some()
+                    && name(&e.input) == image.system
             })
             .and_then(|e| e.matrix(n).ok())
             .map(|m| m.rows());
         Ok(Self {
             part: None,
             part_name: None,
-            units: ms.axes.iter().map(|a| a.unit.clone()).collect(),
+            units: image.units(),
             overview,
             file: None,
             label,
@@ -1214,7 +886,7 @@ impl Source {
             default_position,
             dtype: dtype_name,
             texel,
-            version: image.version.clone(),
+            version: image.version,
             plate: None,
             members: None,
         })
@@ -1262,53 +934,46 @@ impl Source {
                 (i, m)
             })
             .collect();
-        // an image in a well of a plate the file describes goes to that plate, the others
-        // into groups
-        let on_plate = |i: usize| {
-            index_value(&file, i, "well").is_some()
-                && file.plates().len() > index_value(&file, i, "plate").unwrap_or(0) as usize
-        };
+        // the plates the file describes (microgate's model: one per plate, split by
+        // acquisition only when a field of a well was taken in several); an image in a
+        // well of one goes to that plate, the others into groups
+        let plates = model::Plate::of_file(&file);
+        let on_plate: std::collections::HashSet<usize> = plates
+            .iter()
+            .flat_map(|p| {
+                (0..p.wells.len()).flat_map(move |w| {
+                    (0..p.wells[w].fields.len()).filter_map(move |k| p.image_index(w, k))
+                })
+            })
+            .collect();
         let mut skipped = Vec::new();
         let mut members = Vec::new();
-        let mut by_plate: Vec<(i64, WellFields)> = Vec::new();
+        let mut placed: std::collections::HashMap<usize, Member> = Default::default();
         for (i, o) in opened {
             match o {
-                Ok(m) if on_plate(i) => {
-                    let p = index_value(&file, i, "plate").unwrap_or(0);
-                    match by_plate.iter_mut().find(|(k, _)| *k == p) {
-                        Some((_, list)) => list.push((i, m)),
-                        None => by_plate.push((p, vec![(i, m)])),
-                    }
+                Ok(m) if on_plate.contains(&i) => {
+                    placed.insert(i, m);
                 }
                 Ok(m) => members.push(m),
                 Err(e) => skipped.push(e),
             }
         }
-        // a plate is one layer; it splits by acquisition only when a field of a well was
-        // taken in several (a CQ1 file names one acquisition per well)
-        let mut plated: Vec<((i64, Option<i64>), WellFields)> = Vec::new();
-        for (p, list) in by_plate {
-            let key = |i: usize| {
-                (
-                    index_value(&file, i, "well"),
-                    index_value(&file, i, "field"),
-                )
-            };
-            let mut seen = std::collections::HashMap::new();
-            let repeated = list.iter().any(|(i, _)| {
-                let a = index_value(&file, *i, "acquisition");
-                seen.insert(key(*i), a).is_some_and(|b| b != a)
-            });
-            if !repeated {
-                plated.push(((p, None), list));
-                continue;
-            }
-            for (i, m) in list {
-                let a = Some(index_value(&file, i, "acquisition").unwrap_or(0));
-                match plated.iter_mut().find(|(k, _)| *k == (p, a)) {
-                    Some((_, l)) => l.push((i, m)),
-                    None => plated.push(((p, a), vec![(i, m)])),
+        // a plate is one layer when at least one of its images opened
+        let mut plated: Vec<(model::Plate, Vec<(usize, Member)>)> = Vec::new();
+        for plate in plates {
+            let mut fields = Vec::new();
+            for (wi, w) in plate.wells.iter().enumerate() {
+                for (k, f) in w.fields.iter().enumerate() {
+                    let Some(mut m) = plate.image_index(wi, k).and_then(|i| placed.remove(&i))
+                    else {
+                        continue;
+                    };
+                    m.rel = f.path.clone();
+                    fields.push((wi, m));
                 }
+            }
+            if !fields.is_empty() {
+                plated.push((plate, fields));
             }
         }
         if members.is_empty() && plated.is_empty() {
@@ -1348,12 +1013,31 @@ impl Source {
             source.part_name = Some(name);
             out.push(source);
         }
-        for (j, ((p, a), images)) in plated.into_iter().enumerate() {
+        for (j, (plate, fields)) in plated.into_iter().enumerate() {
             let k = ngroups + j;
             if part.is_some_and(|q| q != k) {
                 continue;
             }
-            let (info, ok, name) = file_plate(&file, (p, a), images, field)?;
+            let base = match &plate.name {
+                Some(n) => format!("plate {n}"),
+                None => "plate".to_string(),
+            };
+            let name = match plate.acquisition {
+                Some(a) => format!("{base} acquisition {a}"),
+                None => base,
+            };
+            let info = PlateInfo::from_model(&plate);
+            // field `field` of each well (its "field" value), or every field
+            let ok: Vec<(usize, Member)> = fields
+                .into_iter()
+                .filter(|(_, m)| field == ALL_FIELDS || m.rel == field.to_string())
+                .collect();
+            if ok.is_empty() {
+                return Err(err(format!(
+                    "{name} has no field {field} in any well (at most {} fields)",
+                    info.field_count()
+                )));
+            }
             let mut source = Self::plate_from(info, ok, skipped.clone(), field, choices, None)?;
             source.part = Some(k);
             source.part_name = Some(name);
@@ -1566,21 +1250,23 @@ impl Source {
     /// opens sets the axes, channels and type. Coarser levels than the members have are
     /// added (the last level averaged by 2, 4, ...) until it fits about 2048 pixels.
     fn open_group(
-        location: Location,
-        members: Vec<(String, String)>,
+        group: model::Group,
         chosen: Option<Downsample>,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
-        let scene = Scene::read(&location);
-        progress.start(members.len());
-        let opened: Vec<Result<Member, String>> = par_map(&members, |(rel, name)| {
-            let m = open_member(&location, scene.as_ref(), rel, name);
+        progress.start(group.members.len());
+        let ks: Vec<usize> = (0..group.members.len()).collect();
+        let opened: Vec<Result<Member, String>> = par_map(&ks, |&k| {
+            let m = group
+                .image(k)
+                .map(Member::from_image)
+                .map_err(|e| e.to_string());
             progress.tick();
             m
         });
         let mut skipped = Vec::new();
         let mut ok = Vec::new();
-        for ((_, name), o) in members.iter().zip(opened) {
+        for ((_, name), o) in group.members.iter().zip(opened) {
             match o {
                 Ok(m) => ok.push(((), m)),
                 Err(e) => skipped.push(format!("{name}: {e}")),
@@ -1589,7 +1275,7 @@ impl Source {
         let (kept, more) = compatible(ok);
         skipped.extend(more);
         let kept: Vec<Member> = kept.into_iter().map(|(_, m)| m).collect();
-        Self::from_members(kept, skipped, Some(location), chosen)
+        Self::from_members(kept, skipped, Some(group.location), chosen)
     }
 
     /// Members that fit together (see `mosaic.rs`) as one image, each at its position on
@@ -1681,7 +1367,7 @@ impl Source {
         }
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
-        let omero = first.omero.as_ref();
+        let omero = Some(&first.omero);
         let channels = channels_from(omero, nc);
         let default_position = default_position_of(omero, &axes, &plane_axes, &levels[0].shape);
         let version = first.version.clone();
@@ -1715,12 +1401,12 @@ impl Source {
     /// on a grid. The first field that opens sets the axes, channels and type; fields of
     /// other axes, pixel sizes or channels, or that cannot be read, are left out (named).
     fn open_plate(
-        location: Location,
-        info: PlateInfo,
+        plate: model::Plate,
         field: usize,
         choices: Choices,
         progress: &Progress,
     ) -> Result<Self, ViewerError> {
+        let info = PlateInfo::from_model(&plate);
         let all = field == ALL_FIELDS;
         let picks: Vec<(usize, usize)> = info
             .wells
@@ -1745,22 +1431,15 @@ impl Source {
         }
         // the wells' scenes (NGFF 0.6 positions, one read per well), then every field, on
         // several threads
-        let scenes: Vec<Option<Scene>> = par_map(&info.wells, |w| {
-            if all {
-                Scene::read(&location.child(&w.path))
-            } else {
-                None
-            }
-        });
+        let wis: Vec<usize> = (0..info.wells.len()).collect();
+        let scenes: Vec<Option<Scene>> =
+            par_map(&wis, |&wi| if all { plate.well_scene(wi) } else { None });
         progress.start(picks.len());
         let opened: Vec<Result<Member, String>> = par_map(&picks, |&(wi, k)| {
-            let w = &info.wells[wi];
-            let m = open_member(
-                &location.child(&w.path),
-                scenes[wi].as_ref(),
-                &w.fields[k],
-                &format!("{} field {}", w.name, w.fields[k]),
-            );
+            let m = plate
+                .field(wi, k, scenes[wi].as_ref())
+                .map(Member::from_image)
+                .map_err(|e| e.to_string());
             progress.tick();
             m
         });
@@ -1773,7 +1452,8 @@ impl Source {
                 Err(e) => skipped.push(format!("{} field {}: {e}", w.name, w.fields[k])),
             }
         }
-        Self::plate_from(info, ok, skipped, field, choices, Some(location))
+        let location = plate.location().cloned();
+        Self::plate_from(info, ok, skipped, field, choices, location)
     }
 
     /// A plate as one image (see [`Source::open_plate`]) from its fields `ok` (each with
@@ -1951,7 +1631,7 @@ impl Source {
         levels.extend(made);
         let plane_axes: Vec<usize> = (0..y).filter(|&a| Some(a) != channel_axis).collect();
         let nc = channel_axis.map_or(1, |c| levels[0].shape[c] as usize);
-        let omero = omero_ref.as_ref();
+        let omero = Some(&omero_ref);
         let channels = channels_from(omero, nc);
         let default_position = default_position_of(omero, &axes, &plane_axes, &levels[0].shape);
         Ok(Self {
@@ -2240,7 +1920,7 @@ mod tests {
             {"color": "0000FF", "label": "LaminB1", "window": {"start": 0.0, "end": 1500.0}},
             {"color": "FFFF00", "active": false}
         ]});
-        let c = channels_from(Some(&o), 2);
+        let c = channels_from(Some(&Omero::from_json(&o)), 2);
         assert_eq!(c[0].color, [0.0, 0.0, 1.0]);
         assert_eq!(c[0].window, Some((0.0, 1500.0)));
         assert_eq!(c[1].label, "channel 1");

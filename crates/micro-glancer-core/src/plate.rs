@@ -1,6 +1,5 @@
-//! HCS plates (NGFF "plate" and "well" metadata): the plate's layout, the navigation
-//! tree of a store (plate, wells, fields, label images; series of a bioformats2raw
-//! collection), and the virtual array that shows a whole plate as one image.
+//! HCS plates (NGFF "plate" and "well" metadata): the plate's layout and the virtual
+//! array that shows a whole plate as one image.
 //!
 //! A plate is shown as one image per level: its wells on a grid, one cell per well, each
 //! cell holding every field of the well at its position (see `mosaic.rs`; fields without
@@ -10,17 +9,18 @@
 //! on any image: zoomed out it reads the wells' coarse levels, zoomed in only the wells in
 //! view at finer ones.
 //!
-//! The layout and the tree belong in ozp's Rust crate (DR9) later; they live here until
-//! that crate reads plates.
+//! microgate's model reads the plate (an NGFF plate through ozp's crate, or a file's
+//! plate through micro-reader: `microgate::model::Plate`), and ozp's crate gives the
+//! store's navigation tree (`microgate::ozp::tree`); this module holds how the viewer
+//! lays a plate out.
 
 use std::sync::Arc;
 
 use microgate::arrays::pool::{piece_plan, pieces};
 use microgate::arrays::{region, DType, Out, ReadError, Source, SourceRef};
-use microgate::ozp::Location;
+use microgate::model::Plate;
 
 use crate::mosaic::Placed;
-use serde_json::{json, Map, Value};
 
 /// One well: its path in the plate ("A/1"), its row and column indices, its name ("A1")
 /// and its fields' paths below it ("0", "1", ...).
@@ -40,48 +40,6 @@ pub struct PlateInfo {
     pub rows: Vec<String>,
     pub columns: Vec<String>,
     pub wells: Vec<WellInfo>,
-}
-
-/// The NGFF object `key` of a node's attributes: under "ome" (0.5, 0.6) or at the top
-/// (0.4).
-fn ome<'a>(attrs: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
-    attrs
-        .get("ome")
-        .and_then(|o| o.get(key))
-        .or_else(|| attrs.get(key))
-}
-
-fn names(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    e.get("name")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| i.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The fields of the well at `loc` (their paths), in the order the well lists them.
-fn well_fields(loc: &Location) -> Vec<String> {
-    let Ok(attrs) = loc.attributes() else {
-        return Vec::new();
-    };
-    ome(&attrs, "well")
-        .and_then(|w| w.get("images"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|i| i.get("path").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `f` over `items` on up to 8 threads, in order.
@@ -107,65 +65,25 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync)
 }
 
 impl PlateInfo {
-    /// The plate at `loc`, or None when `loc` is not a plate. Reads every well's
-    /// metadata (for its fields), on several threads.
-    pub fn read(loc: &Location) -> Option<PlateInfo> {
-        let attrs = loc.attributes().ok()?;
-        let plate = ome(&attrs, "plate")?;
-        let rows = names(plate.get("rows"));
-        let columns = names(plate.get("columns"));
-        let listed: Vec<(String, usize, usize)> = plate
-            .get("wells")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|w| {
-                        let path = w.get("path").and_then(Value::as_str)?.to_string();
-                        let index = |k: &str, pos: usize, names: &[String]| {
-                            w.get(k)
-                                .and_then(Value::as_u64)
-                                .map(|i| i as usize)
-                                .or_else(|| {
-                                    // NGFF 0.4 before rowIndex: the path's parts by name
-                                    let part = path.split('/').nth(pos)?;
-                                    names.iter().position(|n| n == part)
-                                })
-                        };
-                        let row = index("rowIndex", 0, &rows)?;
-                        let column = index("columnIndex", 1, &columns)?;
-                        Some((path, row, column))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let fields = par_map(&listed, |(path, _, _)| well_fields(&loc.child(path)));
-        let wells = listed
-            .into_iter()
-            .zip(fields)
-            .map(|((path, row, column), fields)| WellInfo {
-                name: format!(
-                    "{}{}",
-                    rows.get(row).cloned().unwrap_or_else(|| row.to_string()),
-                    columns
-                        .get(column)
-                        .cloned()
-                        .unwrap_or_else(|| column.to_string())
-                ),
-                path,
-                row,
-                column,
-                fields,
-            })
-            .collect();
-        Some(PlateInfo {
-            name: plate
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            rows,
-            columns,
-            wells,
-        })
+    /// The viewer's form of a plate of microgate's model (an NGFF plate or a file's):
+    /// each well with its fields' paths.
+    pub fn from_model(p: &Plate) -> PlateInfo {
+        PlateInfo {
+            name: p.name.clone(),
+            rows: p.rows.clone(),
+            columns: p.columns.clone(),
+            wells: p
+                .wells
+                .iter()
+                .map(|w| WellInfo {
+                    fields: w.field_paths(),
+                    path: w.path.clone(),
+                    name: w.name.clone(),
+                    row: w.row,
+                    column: w.column,
+                })
+                .collect(),
+        }
     }
 
     /// The grid's size: (rows, columns), at least as large as every well's indices.
@@ -413,99 +331,6 @@ impl Source for PlateArray {
 /// A shared plate array.
 pub fn plate_array(a: PlateArray) -> SourceRef {
     Arc::new(a)
-}
-
-/// The navigation tree of the store at `loc` (named `name`, at `path` on disk), as JSON:
-/// `{"kind", "name", "path", "children"}`. A plate lists its wells, each well its fields
-/// (kind "image", with "field"); an image lists its label images (kind "label"); a
-/// bioformats2raw collection its series. A field's label images are not read here (ask
-/// for the field's own tree); a well on its own its fields. `kind` is "plate", "well",
-/// "image", "label", "collection" or "group" (a Zarr group without NGFF metadata the
-/// viewer knows).
-pub fn tree(loc: &Location, name: &str, path: &str) -> Result<Value, String> {
-    let attrs = loc.attributes().map_err(|e| e.to_string())?;
-    let join = |rel: &str| format!("{}/{}", path.trim_end_matches(['/', '\\']), rel);
-    if ome(&attrs, "plate").is_some() {
-        let info = PlateInfo::read(loc).ok_or("unreadable plate metadata")?;
-        let mut wells = info.wells.clone();
-        wells.sort_by_key(|w| (w.row, w.column));
-        let children: Vec<Value> = wells
-            .iter()
-            .map(|w| {
-                let fields: Vec<Value> = w
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .map(|(k, f)| {
-                        json!({"kind": "image", "name": format!("field {f}"),
-                               "path": join(&format!("{}/{f}", w.path)), "field": k,
-                               "well": w.name, "children": []})
-                    })
-                    .collect();
-                json!({"kind": "well", "name": w.name, "path": join(&w.path),
-                       "row": w.row, "column": w.column, "children": fields})
-            })
-            .collect();
-        let (rows, columns) = info.grid();
-        return Ok(
-            json!({"kind": "plate", "name": info.name.clone().unwrap_or(name.to_string()),
-                         "path": path, "rows": info.rows, "columns": info.columns,
-                         "grid": [rows, columns], "fields": info.field_count(),
-                         "children": children}),
-        );
-    }
-    if ome(&attrs, "well").is_some() && ome(&attrs, "multiscales").is_none() {
-        // a well on its own: its fields
-        let children: Vec<Value> = well_fields(loc)
-            .iter()
-            .enumerate()
-            .map(|(k, f)| {
-                json!({"kind": "image", "name": format!("field {f}"), "path": join(f),
-                       "field": k, "children": []})
-            })
-            .collect();
-        return Ok(json!({"kind": "well", "name": name, "path": path, "children": children}));
-    }
-    if ome(&attrs, "multiscales").is_some() {
-        let label = ome(&attrs, "image-label").is_some();
-        let labels = loc
-            .child("labels")
-            .attributes()
-            .ok()
-            .and_then(|a| ome(&a, "labels").cloned())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let children: Vec<Value> = labels
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|l| {
-                json!({"kind": "label", "name": l, "path": join(&format!("labels/{l}")),
-                       "children": []})
-            })
-            .collect();
-        return Ok(
-            json!({"kind": if label { "label" } else { "image" }, "name": name,
-                         "path": path, "children": children}),
-        );
-    }
-    if ome(&attrs, "bioformats2raw.layout").is_some() || attrs.contains_key("bioformats2raw.layout")
-    {
-        // the series "0", "1", ... (the zip and the folder alike: no listing needed)
-        let mut children = Vec::new();
-        for k in 0.. {
-            let child = loc.child(&k.to_string());
-            match tree(&child, &format!("series {k}"), &join(&k.to_string())) {
-                Ok(t) => children.push(t),
-                Err(_) => break,
-            }
-            if k >= 10_000 {
-                break;
-            }
-        }
-        return Ok(json!({"kind": "collection", "name": name, "path": path,
-                         "children": children}));
-    }
-    Ok(json!({"kind": "group", "name": name, "path": path, "children": []}))
 }
 
 #[cfg(test)]

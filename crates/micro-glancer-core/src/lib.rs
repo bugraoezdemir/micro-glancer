@@ -27,7 +27,6 @@ mod gpu;
 mod loader;
 mod luts;
 pub mod mosaic;
-pub mod placement;
 pub mod plate;
 mod scalebar;
 mod source;
@@ -55,14 +54,14 @@ pub use view::{parse_transform, ViewState};
 
 /// The navigation tree of the store at `path` (a folder, or a place in a .zip / .ozx):
 /// a plate's wells and fields, an image's label images, a collection's series (see
-/// [`plate::tree`]), as JSON.
+/// ozp's [`microgate::ozp::tree`]), as JSON.
 pub fn tree(path: &Path) -> Result<serde_json::Value, ViewerError> {
-    let loc = source::locate(path);
+    let loc = microgate::ozp::Location::of(path);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    plate::tree(&loc, &name, &path.to_string_lossy()).map_err(ViewerError)
+    microgate::ozp::tree(&loc, &name, &path.to_string_lossy()).map_err(|e| ViewerError(e.message))
 }
 
 /// The coordinate system a layer's transform is saved into (NGFF 0.6): an edge from the
