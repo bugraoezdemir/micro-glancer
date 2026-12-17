@@ -213,15 +213,19 @@ impl Blocks {
         spatial: usize,
         channels: Option<(usize, u64, u64)>,
     ) -> Result<Vec<u8>, String> {
-        // a block over the channels is read on as many threads as it holds channels: the
-        // loader's workers that would each have read one of them wait for it instead
+        // a block over the channels is read on as many threads as it holds channels, at
+        // least as many as a direct read: the loader's workers that would each have read
+        // one of them wait for it instead. These reads share one thread pool of that size,
+        // so more threads per read do not mean more threads in all. A Columbus plate's
+        // overview (4 channels, 10,640 fields) was sharp after 12.5-14.6 s on the 4
+        // threads of its channels, after 9.5-10.1 s on 8 (2026-12-16, 16 cores).
         let (b0, b1, threads) = match block_of(array, start, stop, spatial) {
             Some((b0, b1)) => (b0, b1, 1),
             None => match across_channels(array, start, stop, channels) {
                 Some((b0, b1)) => {
                     let (axis, ..) = channels.expect("channels");
                     let n = (b1[axis] - b0[axis]) as usize;
-                    (b0, b1, n)
+                    (b0, b1, n.max(crate::source::direct_threads()))
                 }
                 None => return read_region(array.as_ref(), start, stop).map_err(|e| e.0),
             },

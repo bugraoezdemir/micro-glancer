@@ -539,6 +539,15 @@ pub struct Overview {
     pub made: usize,
 }
 
+/// What the strided levels keep of their pieces (see `reduced.rs`): one store for the
+/// process, holding at most what the gate grants it ([`gate`]).
+fn reduced_store() -> &'static std::sync::Arc<crate::reduced::Store> {
+    static STORE: std::sync::OnceLock<std::sync::Arc<crate::reduced::Store>> =
+        std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| crate::reduced::Store::new(|| gate().shares().map_or(0, |s| s.kept) as u64))
+}
+
 /// [`Source::open_field`]'s field for every field of each well.
 pub const ALL_FIELDS: usize = usize::MAX;
 
@@ -563,13 +572,18 @@ pub(crate) fn is_original(path: &Path) -> bool {
 
 /// The process's gate to the microscopes' own formats (decision V-10 = a): a quarter of
 /// the machine's memory for reading (micro-reader's decoding and its cache), on every
-/// thread the process may use. The viewer's own tile cache is apart from it.
+/// thread the process may use. A quarter of that, at most 1 GB, is what the strided
+/// levels keep (`reduced.rs`), taken from micro-reader's cache share so both stay within
+/// the budget (Bugra, 2026-12-16); a Columbus plate of 10,640 fields in 4 channels keeps
+/// about 600 MB. The viewer's own tile cache is apart from it.
 fn gate() -> &'static microgate::Gate {
     static GATE: std::sync::OnceLock<microgate::Gate> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
         let memory = microgate::reader::memory::physical_memory().unwrap_or(8 << 30);
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        microgate::Gate::with_budget(memory / 4, threads)
+        let gate = microgate::Gate::with_budget(memory / 4, threads);
+        gate.keep((memory / 16).min(1 << 30));
+        gate
     })
 }
 
@@ -926,14 +940,13 @@ impl Source {
             .filter(|&i| !file.images()[i].attachment)
             .collect();
         progress.start(picked.len());
-        let opened: Vec<(usize, Result<Member, String>)> = picked
-            .iter()
-            .map(|&i| {
-                let m = file_member(&file, i);
-                progress.tick();
-                (i, m)
-            })
-            .collect();
+        // each image's metadata on several threads: a format may take its time per image
+        // (a CZI of 500 scenes: 17 ms each, 8.4 s one after another)
+        let opened: Vec<(usize, Result<Member, String>)> = par_map(&picked, |&i| {
+            let m = file_member(&file, i);
+            progress.tick();
+            (i, m)
+        });
         // the plates the file describes (microgate's model: one per plate, split by
         // acquisition only when a field of a well was taken in several); an image in a
         // well of one goes to that plate, the others into groups
@@ -1094,6 +1107,9 @@ impl Source {
         let extent = |a: &SourceRef| a.shape()[y].max(a.shape()[x]);
         let mut current = extent(base);
         let (mut f, mut fz) = (2u64, 1u64);
+        // the pieces' every 8th pixel, kept for all the strided levels from 8 on (this
+        // image's part of the process's store: gone with its levels)
+        let scope = crate::reduced::Scope::new(reduced_store());
         while current > coarsest && f <= 1 << 16 {
             if let (true, Some(z)) = (z_too, z_axis) {
                 // z thinned too while its voxels stay no longer than y-x's
@@ -1118,8 +1134,16 @@ impl Source {
                     )
                 }
                 _ => (
-                    crate::mosaic::strided(pieces, &lead, size, (z_axis, fz), f, texel.dtype())
-                        .map_err(err)?,
+                    crate::mosaic::strided(
+                        pieces,
+                        &lead,
+                        size,
+                        (z_axis, fz),
+                        f,
+                        texel.dtype(),
+                        Some(&scope),
+                    )
+                    .map_err(err)?,
                     false,
                 ),
             };
