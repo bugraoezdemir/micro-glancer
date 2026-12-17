@@ -41,7 +41,7 @@ micro-glancer = "micro_glancer.cli:main"
 qt = ["PyQt6>=6.7"]
 # saving a translation into an NGFF 0.4 / 0.5 image (0.6 needs nothing extra)
 save = ["ome_zarr_pyramid>=0.6.1"]
-dev = ["PyQt6>=6.7", "pytest", "ome_zarr_pyramid>=0.6.1"]
+dev = ["PyQt6>=6.7", "pytest", "ome_zarr_pyramid>=0.6.1", "scipy"]
 
 [tool.maturin]
 python-source = "python"
