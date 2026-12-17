@@ -87,6 +87,36 @@ def test_an_rgb_tiff_opens_as_three_channels(tmp_path):
     assert info["dtype"] == "uint8"
 
 
+def test_each_channel_gets_its_own_contrast_when_read_together(tmp_path):
+    """The channels' contrast tiles are read together, up to 8 channels at once: each
+    channel still gets the contrast it gets in a file of its own (10 channels: a batch
+    of 8 and one of 2; several t and z, so the plane picks one of each)."""
+    rng = np.random.default_rng(7)
+    t, z, c = 2, 3, 10
+    data = np.stack(
+        [rng.integers(k * 3000, k * 3000 + 400 + 250 * k, size=(t, z, 64, 80))
+         for k in range(c)],
+        axis=2,
+    ).astype("uint16")
+    path = tmp_path / "channels.ome.tif"
+    tifffile.imwrite(path, data, metadata={"axes": "TZCYX"})
+    v = Viewer.offscreen(200, 160)
+    v.open(str(path))
+    together = [(ch["lo"], ch["hi"]) for ch in v.channels]
+    assert len(together) == c
+    alone = []
+    for k in range(c):
+        one = tmp_path / f"channel{k}.ome.tif"
+        tifffile.imwrite(one, data[:, :, k:k + 1], metadata={"axes": "TZCYX"})
+        w = Viewer.offscreen(200, 160)
+        w.open(str(one))
+        (ch,) = w.channels
+        alone.append((ch["lo"], ch["hi"]))
+    assert together == alone
+    # and they differ, so a channel given another's tile would show
+    assert len(set(together)) == c
+
+
 def test_a_file_that_is_no_image_is_refused(tmp_path):
     path = tmp_path / "notes.txt"
     path.write_text("not an image")

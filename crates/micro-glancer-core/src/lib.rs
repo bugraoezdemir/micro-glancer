@@ -28,6 +28,7 @@ mod loader;
 mod luts;
 pub mod mosaic;
 pub mod plate;
+mod reduced;
 mod scalebar;
 mod source;
 mod tiles;
@@ -2272,20 +2273,61 @@ impl Viewer {
         let (h, w) = (lv.height.min(TILE as u64), lv.width.min(TILE as u64));
         let (ty, tx) = ((lv.height - h) / 2, (lv.width - w) / 2);
         let (plane, _) = source.plane(last, position);
+        let window =
+            |d: &[u8]| source::quantiles(source.texel, d, 0.001, 0.999).filter(|(a, b)| a < b);
+        let alone = |c: usize| {
+            let (start, stop) = source.region(&plane, c, ty, tx, h, w);
+            source
+                .read(last, &start, &stop)
+                .ok()
+                .and_then(|d| window(&d))
+        };
+        // the channels without a window: neighbours read together, up to 8 at once, so a
+        // file's field decodes once for them all (a Columbus plate's middle, 4 channels:
+        // 2.7 s one channel after another); each channel's tile is its part of the read,
+        // the region being one index on every other leading axis
+        let n = source.channels.len();
+        let wanted: Vec<usize> = (0..n)
+            .filter(|&c| source.channels[c].window.is_none())
+            .collect();
+        let mut found: Vec<Option<(f64, f64)>> = vec![None; n];
+        let each = (h * w) as usize * source.texel.bytes();
+        for run in wanted.chunk_by(|a, b| *b == *a + 1) {
+            for batch in run.chunks(8) {
+                let together = source
+                    .channel_axis
+                    .filter(|_| batch.len() > 1)
+                    .and_then(|a| {
+                        let (start, mut stop) = source.region(&plane, batch[0], ty, tx, h, w);
+                        stop[a] = (batch[batch.len() - 1] + 1) as u64;
+                        source
+                            .read(last, &start, &stop)
+                            .ok()
+                            .filter(|d| d.len() == each * batch.len())
+                    });
+                match together {
+                    Some(d) => {
+                        for (k, &c) in batch.iter().enumerate() {
+                            found[c] = window(&d[k * each..(k + 1) * each]);
+                        }
+                    }
+                    None => {
+                        for &c in batch {
+                            found[c] = alone(c);
+                        }
+                    }
+                }
+            }
+        }
         source
             .channels
             .iter()
             .enumerate()
             .map(|(c, info)| {
-                let (lo, hi) = info.window.unwrap_or_else(|| {
-                    let (start, stop) = source.region(&plane, c, ty, tx, h, w);
-                    source
-                        .read(last, &start, &stop)
-                        .ok()
-                        .and_then(|d| source::quantiles(source.texel, &d, 0.001, 0.999))
-                        .filter(|(a, b)| a < b)
-                        .unwrap_or_else(|| source.texel.range())
-                });
+                let (lo, hi) = info
+                    .window
+                    .or(found[c])
+                    .unwrap_or_else(|| source.texel.range());
                 ChannelDisplay {
                     label: info.label.clone(),
                     color: info.color,

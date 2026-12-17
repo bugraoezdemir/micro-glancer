@@ -68,6 +68,25 @@
 - **Large plates open fast**: micro-reader no longer searches its file list linearly per
   plane nor rebuilds every image's facts per read. The Columbus plate of 10,640 fields
   (12 GB) opens in 1.05 s instead of 40.8 s.
+- **Files of many images open faster**: each image's metadata is read on up to 8
+  threads, and the channels' contrast at opening comes from one read for up to 8
+  channels instead of one read per channel (same windows as before). A CZI of 500
+  scenes (27.5 GB) opens in 2.2 s instead of 10.6 s and is sharp in 3.7 s instead of
+  13 s; the Columbus plate opens in 2.0 s instead of 3.9 s.
+- **Zooming through a plate's overview reads each field once**: the levels made by
+  stride keep each field plane's every 8th pixel once read, and every coarser level
+  takes its pixels from it (the same pixels). The kept planes are taken from the
+  memory budget's cache share (a sixteenth of the computer's memory, at most 1 GB),
+  so the viewer stays within the one budget; the least recently used leave first, and
+  an image's planes leave when it is closed. On the Columbus plate in a 1280 x 960
+  window, zooming in to half the view after the overview is sharp takes 0.2 s
+  instead of 9 s, and a quarter 0.1 s instead of 3 s (Linux, 16 CPUs). Until the
+  cache fills, the kept planes are memory on top of it: the peak was 1.2 GB instead
+  of 0.8 GB. microgate is pinned at f1a99b1 (`Gate::keep`, which sets the kept share
+  aside).
+- **A plate's tiles read on more threads**: a tile read across a plate's channels runs
+  on at least as many threads as a direct read (8 on most computers) instead of one per
+  channel. The Columbus plate's overview is sharp in 9.5-10 s instead of 12.5-14.5 s.
 - **Status messages go after a few seconds**, and opening an image clears what an
   earlier one left (an error, the values under the pointer).
 - **The core reads through microgate** (Workplan V12, decision V-6 = d): it depends on

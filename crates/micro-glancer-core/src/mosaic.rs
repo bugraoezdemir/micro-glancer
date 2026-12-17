@@ -531,7 +531,9 @@ pub fn mosaic_array(a: MosaicArray) -> SourceRef {
 /// the result is grid pixel `f k` of the mosaic. Each piece keeps the pixels that fall on
 /// that grid, read as dyna's stepped view of the piece (a file's image reads only the
 /// rows and tiles that hold them, see microgate's `ImageSource::stepped`), then cast to
-/// `dtype`. `lead` and `size` are the mosaic's leading axes and its (y, x) size.
+/// `dtype`. `lead` and `size` are the mosaic's leading axes and its (y, x) size. For
+/// f >= 8 a piece's pixels come from `scope`'s store where it keeps them (see `reduced.rs`): each
+/// piece plane's every 8th pixel, read once for all these levels.
 pub fn strided(
     pieces: &[(SourceRef, [u64; 2])],
     lead: &[u64],
@@ -539,10 +541,11 @@ pub fn strided(
     (z, fz): (Option<usize>, u64),
     f: u64,
     dtype: DType,
+    scope: Option<&Arc<crate::reduced::Scope>>,
 ) -> Result<SourceRef, String> {
     let n = lead.len() + 2;
     let mut out = Vec::with_capacity(pieces.len());
-    for (a, at) in pieces {
+    for (i, (a, at)) in pieces.iter().enumerate() {
         let s = a.shape().to_vec();
         // the piece's first pixel on the grid of f: its offset from the piece's corner
         let phase = [(f - at[0] % f) % f, (f - at[1] % f) % f];
@@ -558,8 +561,12 @@ pub fn strided(
         if let Some(z) = z {
             step[z] = fz.max(1);
         }
-        let mut v =
-            microgate::arrays::sliced(a.clone(), &start, &s, &step).map_err(|e| e.to_string())?;
+        let kept = scope.and_then(|sc| crate::reduced::level(sc, i, a, phase, f, (z, fz)));
+        let mut v = match kept {
+            Some(v) => v,
+            None => microgate::arrays::sliced(a.clone(), &start, &s, &step)
+                .map_err(|e| e.to_string())?,
+        };
         if v.dtype() != dtype {
             v = Arc::new(microgate::arrays::Cast::new(v, dtype).map_err(|e| e.to_string())?);
         }

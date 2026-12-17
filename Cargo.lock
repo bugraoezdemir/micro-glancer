@@ -1334,12 +1334,14 @@ dependencies = [
 [[package]]
 name = "microgate"
 version = "0.0.1"
-source = "git+https://github.com/bugraoezdemir/microgate?rev=19b4266d330ea0976d53bb5c49e8a8933e0c5719#19b4266d330ea0976d53bb5c49e8a8933e0c5719"
+source = "git+https://github.com/bugraoezdemir/microgate?rev=f1a99b10c7d8a6364887cee7466f3ab84e522ec9#f1a99b10c7d8a6364887cee7466f3ab84e522ec9"
 dependencies = [
  "dyna-zarr-arrays",
  "dyna-zarr-transforms",
  "micro-reader",
  "ome-zarr-pyramid",
+ "zarrs",
+ "zarrs_zip",
 ]
 
 [[package]]
